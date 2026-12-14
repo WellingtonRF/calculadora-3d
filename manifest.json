@@ -1,0 +1,30 @@
+{
+  "name": "Calculadora 3D — Preço Fácil",
+  "short_name": "Calc 3D",
+  "description": "Calculadora de preços e lucro para impressão 3D (Shopee, TikTok Shop, Mercado Livre, Anycubic Kobra X e Creality Ender 3).",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f6fb",
+  "theme_color": "#2563eb",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
