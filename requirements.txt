@@ -1,0 +1,3 @@
+# Dependência recomendada para hash de senhas Argon2id (OWASP)
+# O sistema também possui fallback nativo para scrypt se executado apenas com stdlib.
+argon2-cffi>=23.1.0
