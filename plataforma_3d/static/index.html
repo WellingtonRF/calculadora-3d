@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Plataforma 3D Inteligente — Gestão + Agente IA Local</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+
+<!-- ==================== TELA DE LOGIN / SETUP INICIAL ==================== -->
+<section id="authScreen" class="auth-screen">
+  <div class="auth-card">
+    <div class="auth-logo">
+      <div class="auth-logo-mark">3D</div>
+      <div>
+        <h1>Plataforma 3D Inteligente</h1>
+        <p class="sub">Servidor Local + Agente Ollama + Gestão Financeira</p>
+      </div>
+    </div>
+
+    <div id="authErr" class="auth-err hidden"></div>
+
+    <!-- Setup do 1º Administrador (exibido apenas na 1ª execução) -->
+    <form id="setupForm" class="hidden">
+      <div class="auth-note">
+        <strong>Primeiro acesso detectado:</strong> crie a conta principal de <strong>ADMINISTRADOR</strong>. A senha será protegida com hash seguro (<span id="hashAlgoTxt">Argon2id</span>).
+      </div>
+      <div class="field"><label for="setupNome">Nome completo</label><input id="setupNome" type="text" required placeholder="Ex.: Wellington" /></div>
+      <div class="field"><label for="setupUser">Nome de usuário</label><input id="setupUser" type="text" required placeholder="Ex.: admin" /></div>
+      <div class="field"><label for="setupEmail">E-mail</label><input id="setupEmail" type="email" required placeholder="voce@exemplo.com" /></div>
+      <div class="field"><label for="setupSenha">Senha (mínimo 6 caracteres)</label><input id="setupSenha" type="password" required minlength="6" /></div>
+      <button type="submit" class="btn primary" style="width:100%; justify-content:center; padding:11px;">Criar Administrador e Entrar</button>
+    </form>
+
+    <!-- Login normal -->
+    <form id="loginForm" class="hidden">
+      <div class="field"><label for="loginId">Usuário ou E-mail</label><input id="loginId" type="text" required autocomplete="username" /></div>
+      <div class="field"><label for="loginSenha">Senha</label><input id="loginSenha" type="password" required autocomplete="current-password" /></div>
+      <button type="submit" class="btn primary" style="width:100%; justify-content:center; padding:11px;">Entrar no Sistema</button>
+      <p class="muted" style="margin-top:12px; text-align:center;">
+        Esqueceu sua senha? Solicite redefinição ao <strong>ADMINISTRADOR</strong> do servidor.
+      </p>
+    </form>
+  </div>
+</section>
+
+<!-- ==================== APLICATIVO PRINCIPAL ==================== -->
+<div id="appShell" class="app-shell hidden">
+  <aside id="sidebar" class="sidebar">
+    <div class="side-brand">
+      <div class="auth-logo-mark" style="width:36px; height:36px; font-size:0.95rem;">3D</div>
+      <div>
+        <strong>Plataforma 3D</strong>
+        <span>Servidor Local + Ollama</span>
+      </div>
+    </div>
+
+    <div class="nav-group">Principal</div>
+    <button class="nav-item active" data-view="dashboard"><span>Dashboard</span></button>
+    <button class="nav-item" data-view="calculadora"><span>Calculadora 3D</span></button>
+    <button class="nav-item" data-view="produtos"><span>Produtos &amp; Vendas</span></button>
+    <button class="nav-item" data-view="estudio" data-perm="estudio.ver"><span>Estúdio 3D</span></button>
+
+    <div class="nav-group">Inteligência de Mercado</div>
+    <button class="nav-item" data-view="garimpo"><span>Garimpo de Filamentos</span></button>
+    <button class="nav-item" data-view="radar"><span>Radar de Produtos 3D</span></button>
+    <button class="nav-item" data-view="notificacoes">
+      <span>Notificações</span>
+      <span id="sideNotifBadge" class="nav-badge hidden">0</span>
+    </button>
+
+    <div class="nav-group">Agente IA &amp; Controle</div>
+    <button class="nav-item" data-view="agente" data-perm="agente.ver">
+      <span>Central do Agente IA</span>
+      <span id="sidePendBadge" class="nav-badge hidden">0</span>
+    </button>
+    <button class="nav-item" data-view="automacoes" data-perm="automacoes.gerenciar"><span>Automações &amp; Backups</span></button>
+    <button class="nav-item" data-view="usuarios" data-perm="usuarios.gerenciar"><span>Usuários &amp; Permissões</span></button>
+  </aside>
+
+  <div class="main-area">
+    <header class="topbar">
+      <div class="top-left">
+        <button type="button" id="btnMenuToggle" class="menu-toggle">☰</button>
+        <h2 id="pageTitle" class="page-title">Dashboard</h2>
+      </div>
+      <div class="top-right">
+        <span id="topOllamaPill" class="pill">Ollama...</span>
+        <span id="topMarketPill" class="pill">Mercado...</span>
+        <span id="topUserPill" class="pill blue">Usuário</span>
+        <button type="button" id="btnLogout" class="btn sm">Sair</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- 1. DASHBOARD -->
+      <section id="view-dashboard" class="view active">
+        <div class="kpi-grid">
+          <div class="kpi blue"><div class="kpi-label">Faturamento Acumulado</div><div class="kpi-val" id="kpiFat">R$ 0,00</div><div class="kpi-sub" id="kpiVendasSub">0 vendas registradas</div></div>
+          <div class="kpi green"><div class="kpi-label">Lucro Líquido</div><div class="kpi-val" id="kpiLucro">R$ 0,00</div><div class="kpi-sub" id="kpiMargemSub">Margem média: 0,0%</div></div>
+          <div class="kpi"><div class="kpi-label">Custo de Produção</div><div class="kpi-val" id="kpiCusto">R$ 0,00</div><div class="kpi-sub" id="kpiProdsSub">0 produtos cadastrados</div></div>
+          <div class="kpi"><div class="kpi-label">Alertas &amp; Agente IA</div><div class="kpi-val" id="kpiAlertas">0</div><div class="kpi-sub" id="kpiPendSub">0 recomendações pendentes</div></div>
+        </div>
+
+        <div class="grid-12">
+          <div class="card">
+            <div class="card-head">
+              <h2>Evolução de Receita e Lucro (Vendas Reais)</h2>
+              <button type="button" class="btn sm" id="btnRefreshDash">Atualizar</button>
+            </div>
+            <div id="dashChart" style="min-height:190px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Notificações Importantes</h2><button type="button" class="btn sm" data-goto="notificacoes">Ver todas</button></div>
+            <div id="dashNotifs"></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Produtos Mais Rentáveis</h2><button type="button" class="btn sm" data-goto="produtos">Gerenciar</button></div>
+            <div class="table-wrap"><table class="tbl"><thead><tr><th>Produto</th><th>Canal</th><th class="num">Preço</th><th class="num">Lucro</th><th class="num">Margem</th></tr></thead><tbody id="dashTopProds"></tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Filamentos Mais Baratos Encontrados</h2><button type="button" class="btn sm" data-goto="garimpo">Garimpar</button></div>
+            <div class="table-wrap"><table class="tbl"><thead><tr><th>Material</th><th>Fornecedor</th><th class="num">R$/kg</th><th class="num">Economia</th></tr></thead><tbody id="dashTopFils"></tbody></table></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Oportunidades de Mercado (Radar 3D)</h2><button type="button" class="btn sm" data-goto="radar">Abrir Radar</button></div>
+            <div class="table-wrap"><table class="tbl"><thead><tr><th>Produto</th><th>Classificação</th><th class="num">Sugerido</th><th class="num">Margem</th></tr></thead><tbody id="dashOportunidades"></tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Atividades Recentes do Agente IA</h2><button type="button" class="btn sm" data-goto="agente">Central IA</button></div>
+            <div class="table-wrap"><table class="tbl"><thead><tr><th>Tarefa</th><th>Resumo</th><th>Data</th></tr></thead><tbody id="dashAtividades"></tbody></table></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. CALCULADORA INTELIGENTE -->
+      <section id="view-calculadora" class="view">
+        <div class="grid-12">
+          <div class="card">
+            <div class="card-head"><h2>Calculadora Inteligente de Rentabilidade</h2></div>
+            <div class="field"><label>Canal de venda (tabelas reais 2026)</label><div id="calcCanais" class="chips"></div></div>
+            <div class="field"><label>Impressora</label><div id="calcImpressoras" class="chips"></div><div id="calcImpInfo" class="muted"></div></div>
+
+            <div class="form-grid">
+              <div class="field"><label for="cNome">Nome do produto</label><input id="cNome" type="text" value="Suporte 3D" /></div>
+              <div class="field"><label for="cCategoria">Categoria</label><input id="cCategoria" type="text" value="Organizadores" /></div>
+              <div class="field"><label for="cPeso">Peso da peça (g)</label><input id="cPeso" type="number" step="1" min="0" value="100" /></div>
+              <div class="field"><label for="cTempo">Tempo impressão (h)</label><input id="cTempo" type="number" step="0.25" min="0" value="3" /></div>
+              <div class="field"><label for="cPrecoKg">Filamento (R$/kg)</label><input id="cPrecoKg" type="number" step="1" min="0" value="95" /></div>
+              <div class="field"><label for="cPrecoVenda">Preço de venda (R$)</label><input id="cPrecoVenda" type="number" step="0.10" min="0" value="40.90" /></div>
+              <div class="field"><label for="cMargemAlvo">Meta de margem (%)</label><input id="cMargemAlvo" type="number" step="1" min="0" max="95" value="30" /></div>
+              <div class="field"><label for="cMaoObra">Mão de obra / peça (R$)</label><input id="cMaoObra" type="number" step="0.50" min="0" value="2.50" /></div>
+              <div class="field"><label for="cEmbalagem">Embalagem (R$)</label><input id="cEmbalagem" type="number" step="0.10" min="0" value="1.00" /></div>
+              <div class="field"><label for="cDeprec">Depreciação (R$)</label><input id="cDeprec" type="number" step="0.10" min="0" value="0.50" /></div>
+              <div class="field"><label for="cManut">Manutenção (R$)</label><input id="cManut" type="number" step="0.10" min="0" value="0.30" /></div>
+              <div class="field"><label for="cPerdas">Perdas/falhas (R$)</label><input id="cPerdas" type="number" step="0.10" min="0" value="0.20" /></div>
+              <div class="field"><label for="cImposto">Impostos (%)</label><input id="cImposto" type="number" step="0.5" min="0" max="90" value="10" /></div>
+              <div class="field"><label for="cTarifaKwh">Tarifa luz (R$/kWh)</label><input id="cTarifaKwh" type="number" step="0.01" min="0" value="0.95" /></div>
+              <div class="field"><label for="cAfiliado">Afiliado TikTok (%)</label><input id="cAfiliado" type="number" step="0.5" min="0" max="90" value="0" /></div>
+              <div class="field"><label for="cQtd">Qtd. mensal estimada</label><input id="cQtd" type="number" step="1" min="1" value="50" /></div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
+              <button type="button" class="btn primary" id="btnAplicarSugerido">Usar preço sugerido pelo peso</button>
+              <button type="button" class="btn success" id="btnSalvarProdutoCalc" data-perm="produtos.editar">Salvar como Produto no Banco</button>
+              <button type="button" class="btn" id="btnSimularMatriz">Simular matriz de preços</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Resultado Financeiro Completo</h2><span id="cFaixaBadge" class="pill blue"></span></div>
+            <div class="kpi-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="kpi green"><div class="kpi-label">Lucro Líquido / Peça</div><div class="kpi-val" id="crLucro">—</div><div class="kpi-sub" id="crMargem">Margem: —</div></div>
+              <div class="kpi blue"><div class="kpi-label">Sugerido pelo Peso (,90)</div><div class="kpi-val" id="crSugerido">—</div><div class="kpi-sub" id="crMinimo">Mínimo exato: —</div></div>
+              <div class="kpi"><div class="kpi-label">Rentabilidade / Hora</div><div class="kpi-val" id="crHora">—</div><div class="kpi-sub" id="crRoi">ROI: —</div></div>
+              <div class="kpi"><div class="kpi-label">Lucro Mensal Estimado</div><div class="kpi-val" id="crMensal">—</div><div class="kpi-sub" id="crEquilibrio">Empate: —</div></div>
+            </div>
+            <table class="tbl" id="crDetalhes"></table>
+          </div>
+        </div>
+
+        <div id="cardMatriz" class="card hidden">
+          <div class="card-head"><h2>Simulação: Preço do Filamento × Preço de Venda</h2></div>
+          <div class="table-wrap"><table class="tbl"><thead><tr><th>Filamento/kg</th><th>Preço Venda</th><th class="num">Custo Total</th><th class="num">Lucro Líquido</th><th class="num">Margem</th><th class="num">R$/hora</th></tr></thead><tbody id="matrizBody"></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- 3. PRODUTOS & VENDAS -->
+      <section id="view-produtos" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Catálogo de Produtos Cadastrados</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Produto</th><th>Canal</th><th class="num">Peso</th><th class="num">Custo</th><th class="num">Venda</th><th class="num">Lucro</th><th class="num">Margem</th><th></th></tr></thead>
+                <tbody id="prodsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" data-perm="vendas.registrar">
+            <div class="card-head"><h2>Registrar Nova Venda</h2></div>
+            <form id="vendaForm">
+              <div class="field"><label for="vProdSel">Produto cadastrado (opcional)</label><select id="vProdSel"><option value="">— Digitar manualmente —</option></select></div>
+              <div class="form-grid">
+                <div class="field"><label for="vNome">Nome do produto</label><input id="vNome" type="text" required /></div>
+                <div class="field"><label for="vCanal">Canal</label>
+                  <select id="vCanal">
+                    <option value="shopee_2026">Shopee</option>
+                    <option value="tiktok_shop_2026">TikTok Shop</option>
+                    <option value="ml_classico_2026">Mercado Livre</option>
+                    <option value="ml_premium_2026">ML Sem Juros</option>
+                    <option value="venda_direta">Venda Direta (Pix)</option>
+                  </select>
+                </div>
+                <div class="field"><label for="vQtd">Quantidade</label><input id="vQtd" type="number" min="1" value="1" required /></div>
+                <div class="field"><label for="vPreco">Preço unitário (R$)</label><input id="vPreco" type="number" step="0.01" min="0" required /></div>
+                <div class="field"><label for="vCusto">Custo unitário (R$)</label><input id="vCusto" type="number" step="0.01" min="0" required /></div>
+                <div class="field"><label for="vObs">Observação</label><input id="vObs" type="text" placeholder="Pedido / cliente" /></div>
+              </div>
+              <button type="submit" class="btn success">Registrar Venda</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Histórico de Vendas</h2></div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Produto</th><th>Canal</th><th class="num">Qtd</th><th class="num">Receita</th><th class="num">Lucro</th><th class="num">Margem</th></tr></thead>
+              <tbody id="vendasBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3B. ESTÚDIO 3D (ABA INTERNA INTEGRADA) -->
+      <section id="view-estudio" class="view">
+        <div class="grid-12">
+          <!-- Visualizador 3D + Métricas + Ações -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 id="stModelTitle">Visualizador 3D — Nenhuma peça carregada</h2>
+                <div class="muted" id="stMesaSub">Mesa ativa: Anycubic Kobra X (250 × 250 × 250 mm)</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <label class="btn sm primary" style="cursor:pointer;">
+                  Abrir STL / OBJ
+                  <input id="stFileInput" type="file" accept=".stl,.obj" class="hidden" />
+                </label>
+                <button type="button" class="btn sm" id="btnStWireframe">Wireframe</button>
+                <button type="button" class="btn sm" id="btnStResetCam">Centralizar</button>
+              </div>
+            </div>
+
+            <div class="studio-canvas-wrap">
+              <canvas id="stCanvas"></canvas>
+              <div class="studio-canvas-bar">
+                <span id="stFitBadge" class="pill ok">Mesa pronta</span>
+              </div>
+              <div class="studio-canvas-hint">Arraste para girar • Roda do mouse para zoom</div>
+            </div>
+
+            <div class="studio-metrics">
+              <div class="studio-metric"><span>Dimensões (X×Y×Z)</span><strong id="stDims">—</strong></div>
+              <div class="studio-metric"><span>Triângulos</span><strong id="stTris">—</strong></div>
+              <div class="studio-metric"><span>Volume sólido</span><strong id="stVol">—</strong></div>
+              <div class="studio-metric"><span>Peso estimado</span><strong id="stPeso" class="txt-green">—</strong></div>
+              <div class="studio-metric"><span>Tempo estimado</span><strong id="stTempo">—</strong></div>
+            </div>
+
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; align-items:center;">
+              <input id="stSaveNome" type="text" placeholder="Nome do modelo para biblioteca" style="max-width:220px;" />
+              <input id="stSaveCat" type="text" placeholder="Categoria" value="Personalizado" style="max-width:140px;" />
+              <button type="button" class="btn sm success" id="btnStSalvarLib" data-perm="estudio.editar">Salvar na Biblioteca</button>
+              <button type="button" class="btn sm primary" id="btnStEnviarCalc">Enviar para Calculadora 3D</button>
+            </div>
+          </div>
+
+          <!-- Painel lateral de ferramentas do Estúdio 3D -->
+          <div class="card">
+            <div class="subtabs">
+              <button type="button" class="subtab-btn active" data-st-tab="configurador">Configurador</button>
+              <button type="button" class="subtab-btn" data-st-tab="editor">Editor</button>
+              <button type="button" class="subtab-btn" data-st-tab="preparacao">Preparação</button>
+              <button type="button" class="subtab-btn" data-st-tab="conversor">Conversor</button>
+              <button type="button" class="subtab-btn" data-st-tab="ia">IA Ollama</button>
+            </div>
+
+            <!-- Sub-aba 1: Configurador Paramétrico -->
+            <div id="stPanel-configurador" class="subpanel active">
+              <p class="muted" style="margin-top:0;">Crie uma peça 3D sólida pronta para impressão e exportação em STL/OBJ:</p>
+              <div class="field">
+                <label for="stGenTipo">Tipo de peça paramétrica</label>
+                <select id="stGenTipo">
+                  <option value="organizador">Caixa / Organizador com divisórias</option>
+                  <option value="suporte_celular">Suporte para Celular</option>
+                  <option value="chaveiro_placa">Chaveiro / Placa com alça</option>
+                  <option value="vaso_geometrico">Vaso Decorativo Geométrico</option>
+                </select>
+              </div>
+              <div class="form-grid">
+                <div class="field"><label for="stGenW">Largura / Diâmetro (mm)</label><input id="stGenW" type="number" min="25" max="220" value="100" /></div>
+                <div class="field"><label for="stGenD">Profundidade (mm)</label><input id="stGenD" type="number" min="15" max="220" value="80" /></div>
+                <div class="field"><label for="stGenH">Altura (mm)</label><input id="stGenH" type="number" min="2" max="220" value="55" /></div>
+                <div class="field"><label for="stGenWall">Espessura parede (mm)</label><input id="stGenWall" type="number" step="0.4" min="1.6" max="8" value="3.0" /></div>
+                <div class="field"><label for="stGenDiv">Divisórias / Lados</label><input id="stGenDiv" type="number" min="1" max="24" value="2" /></div>
+              </div>
+              <button type="button" class="btn primary" id="btnStGerar" style="width:100%; justify-content:center;">Gerar Peça 3D Agora</button>
+            </div>
+
+            <!-- Sub-aba 2: Editor de Modelos -->
+            <div id="stPanel-editor" class="subpanel">
+              <p class="muted" style="margin-top:0;">Transforme a malha 3D carregada (escala, rotação, espelho e apoio Z=0):</p>
+              <div class="form-grid">
+                <div class="field"><label for="stEdSx">Escala X (%)</label><input id="stEdSx" type="number" step="5" min="10" max="500" value="100" /></div>
+                <div class="field"><label for="stEdSy">Escala Y (%)</label><input id="stEdSy" type="number" step="5" min="10" max="500" value="100" /></div>
+                <div class="field"><label for="stEdSz">Escala Z (%)</label><input id="stEdSz" type="number" step="5" min="10" max="500" value="100" /></div>
+                <div class="field"><label for="stEdRx">Rotação X (°)</label><input id="stEdRx" type="number" step="15" value="0" /></div>
+                <div class="field"><label for="stEdRy">Rotação Y (°)</label><input id="stEdRy" type="number" step="15" value="0" /></div>
+                <div class="field"><label for="stEdRz">Rotação Z (°)</label><input id="stEdRz" type="number" step="15" value="0" /></div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+                <button type="button" class="btn sm" data-st-rot="x">Girar X +90°</button>
+                <button type="button" class="btn sm" data-st-rot="y">Girar Y +90°</button>
+                <button type="button" class="btn sm" data-st-rot="z">Girar Z +90°</button>
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.83rem; margin-left:4px;">
+                  <input id="stEdMirror" type="checkbox" /> Espelhar X
+                </label>
+              </div>
+              <button type="button" class="btn primary" id="btnStAplicarEdit" style="width:100%; justify-content:center;">Aplicar Transformação e Apoiar na Mesa</button>
+            </div>
+
+            <!-- Sub-aba 3: Preparação para Impressão -->
+            <div id="stPanel-preparacao" class="subpanel">
+              <p class="muted" style="margin-top:0;">Configure impressora, filamento e parâmetros de fatiamento para estimativa real:</p>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="stPrepImp">Impressora</label>
+                  <select id="stPrepImp">
+                    <option value="anycubic_kobra_x">Anycubic Kobra X (250×250×250)</option>
+                    <option value="creality_ender_3">Creality Ender 3 (220×220×250)</option>
+                    <option value="personalizada">Outra (220×220×220)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="stPrepMat">Material</label>
+                  <select id="stPrepMat">
+                    <option value="PLA">PLA (1,24 g/cm³)</option>
+                    <option value="PLA+">PLA+ (1,24 g/cm³)</option>
+                    <option value="PETG">PETG (1,27 g/cm³)</option>
+                    <option value="ABS">ABS (1,04 g/cm³)</option>
+                    <option value="TPU">TPU (1,21 g/cm³)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="stPrepCamada">Altura de camada (mm)</label>
+                  <select id="stPrepCamada">
+                    <option value="0.12">0,12 mm (Alta qualidade)</option>
+                    <option value="0.16">0,16 mm (Detalhada)</option>
+                    <option value="0.20" selected>0,20 mm (Padrão)</option>
+                    <option value="0.28">0,28 mm (Rápida)</option>
+                  </select>
+                </div>
+                <div class="field"><label for="stPrepInfill">Preenchimento / Infill (%)</label><input id="stPrepInfill" type="number" min="0" max="100" step="5" value="20" /></div>
+                <div class="field"><label for="stPrepParedes">Paredes / Perímetros</label><input id="stPrepParedes" type="number" min="1" max="8" value="2" /></div>
+              </div>
+              <label style="display:flex; align-items:center; gap:8px; font-size:0.85rem; margin-bottom:12px;">
+                <input id="stPrepSuporte" type="checkbox" /> Incluir estimativa de suportes (+15% filamento)
+              </label>
+              <button type="button" class="btn primary" id="btnStRecalcPrep" style="width:100%; justify-content:center;">Recalcular Preparação</button>
+              <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+                <div class="field">
+                  <label for="stFatiadorSel">Fatiadores detectados no servidor Windows</label>
+                  <select id="stFatiadorSel"><option value="">Verificando fatiadores...</option></select>
+                </div>
+                <button type="button" class="btn sm success" id="btnStAbrirFatiador" data-perm="estudio.editar" style="width:100%; justify-content:center;">Exportar STL e Abrir no Fatiador</button>
+                <div id="stFatiadorInfo" class="muted" style="margin-top:6px; font-size:0.78rem;"></div>
+              </div>
+            </div>
+
+            <!-- Sub-aba 4: Conversor de Arquivos -->
+            <div id="stPanel-conversor" class="subpanel">
+              <p class="muted" style="margin-top:0;">Converta e baixe o modelo atualmente carregado (incluindo edições aplicadas):</p>
+              <div class="field">
+                <label for="stConvFmt">Formato de saída</label>
+                <select id="stConvFmt">
+                  <option value="stl_bin">STL Binário (.stl — compacto, padrão fatiadores)</option>
+                  <option value="stl_ascii">STL ASCII (.stl — texto legível)</option>
+                  <option value="obj">Wavefront OBJ (.obj — modelagem 3D)</option>
+                </select>
+              </div>
+              <button type="button" class="btn success" id="btnStConverter" style="width:100%; justify-content:center;">Converter e Baixar Arquivo</button>
+              <div id="stConvOut" class="muted" style="margin-top:10px;"></div>
+            </div>
+
+            <!-- Sub-aba 5: Assistente de IA Ollama -->
+            <div id="stPanel-ia" class="subpanel">
+              <p class="muted" style="margin-top:0;">Use o mesmo agente Ollama do sistema para revisar orientação, suportes, velocidade e economia desta peça:</p>
+              <div class="field">
+                <label for="stIaPergunta">O que deseja analisar nesta peça?</label>
+                <textarea id="stIaPergunta" rows="3" placeholder="Ex.: Qual melhor orientação e configuração para economizar filamento sem perder resistência?">Analise a preparação de impressão desta peça (orientação, aderência, suportes e economia de material).</textarea>
+              </div>
+              <button type="button" class="btn primary" id="btnStAnalisarIa" style="width:100%; justify-content:center;">Analisar Peça com Ollama</button>
+              <div id="stIaResp" class="report-box hidden" style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Biblioteca de Modelos 3D (Persistida no SQLite + dados/modelos_3d/) -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Biblioteca de Modelos 3D</h2>
+              <div class="muted">Modelos salvos no servidor local (SQLite + <code>dados/modelos_3d/</code>), compartilhados conforme permissões.</div>
+            </div>
+            <button type="button" class="btn sm" id="btnStRefreshLib">Atualizar Biblioteca</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>Modelo</th><th>Categoria</th><th>Dimensões (mm)</th><th class="num">Triângulos</th>
+                  <th class="num">Peso est.</th><th class="num">Tempo est.</th><th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="stLibBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. GARIMPO INTELIGENTE DE FILAMENTOS -->
+      <section id="view-garimpo" class="view">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Garimpo Inteligente de Filamentos</h2>
+              <div class="muted">Consulta fontes públicas reais (API 3D Lab, API 3D Fila e Busca Web RSS). Frete ou preço indisponível nunca é inventado.</div>
+            </div>
+            <button type="button" class="btn primary" id="btnExecGarimpo" data-perm="garimpo.executar">Pesquisar Preços Reais Agora</button>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px;">
+            <span class="muted">Materiais para pesquisar:</span>
+            <div id="garimpoMats" class="chips" style="margin:0;"></div>
+            <select id="garimpoFiltro" style="max-width:190px; margin-left:auto;">
+              <option value="">Filtrar ranking: Todos</option>
+              <option value="PLA">PLA</option><option value="PLA+">PLA+</option>
+              <option value="PETG">PETG</option><option value="ABS">ABS</option><option value="TPU">TPU</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>#</th><th>Material</th><th>Produto / Marca</th><th>Peso</th><th class="num">Anunciado</th>
+                  <th class="num">Preço/kg</th><th>Frete</th><th class="num">Economia</th><th>Fornecedor</th><th>Consultado</th><th>Link</th>
+                </tr>
+              </thead>
+              <tbody id="garimpoBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. RADAR DE PRODUTOS VENCEDORES -->
+      <section id="view-radar" class="view">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Radar de Produtos Vencedores (Impressão 3D)</h2>
+              <div class="muted">Separa claramente indícios públicos observados no Brasil de estimativas técnicas/IA e calcula rentabilidade real.</div>
+            </div>
+            <button type="button" class="btn primary" id="btnExecRadar" data-perm="radar.executar">Executar Varredura Real</button>
+          </div>
+          <div id="radarCats" class="chips"></div>
+          <div id="radarGrid" class="radar-grid" style="margin-top:12px;"></div>
+        </div>
+      </section>
+
+      <!-- 6. CENTRAL DO AGENTE IA (OLLAMA) -->
+      <section id="view-agente" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Conexão com Ollama Local</h2>
+              <span id="agStatusBadge" class="pill">Verificando...</span>
+            </div>
+            <div id="agConfigBox">
+              <div class="field"><label for="agUrl">Endereço da API Ollama</label><input id="agUrl" type="text" placeholder="http://127.0.0.1:11434" /></div>
+              <div class="field"><label for="agModelo">Modelo instalado selecionado</label><select id="agModelo"><option value="">— Nenhum modelo instalado —</option></select></div>
+              <div class="form-grid">
+                <div class="field"><label for="agTemp">Temperatura</label><input id="agTemp" type="number" step="0.1" min="0" max="1" /></div>
+                <div class="field"><label for="agTokens">Máx. tokens</label><input id="agTokens" type="number" step="50" min="100" max="4000" /></div>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
+                <button type="button" class="btn primary" id="btnSalvarOllama" data-perm="agente.configurar">Salvar Configuração</button>
+                <button type="button" class="btn" id="btnTestarOllama" data-perm="agente.configurar">Testar Comunicação</button>
+              </div>
+              <div id="agTestOut" class="muted" style="margin-top:10px;"></div>
+            </div>
+
+            <div data-perm="agente.configurar" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+              <div class="field">
+                <label for="agPullModelo">Baixar novo modelo no Ollama (ex.: llama3.2:3b, qwen2.5:3b, gemma3:4b)</label>
+                <div style="display:flex; gap:8px;">
+                  <input id="agPullModelo" type="text" placeholder="llama3.2:3b" />
+                  <button type="button" class="btn success" id="btnPullModelo">Baixar Modelo</button>
+                </div>
+              </div>
+              <div id="agPullStatus" class="muted"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Relatórios Automáticos &amp; Auditoria do Agente</h2>
+              <div style="display:flex; gap:6px;" data-perm="relatorios.gerar">
+                <button type="button" class="btn sm primary" id="btnRelDiario">Gerar Diário</button>
+                <button type="button" class="btn sm" id="btnRelSemanal">Gerar Semanal</button>
+              </div>
+            </div>
+            <div id="relatoriosLista" style="margin-bottom:10px;"></div>
+            <div id="relatorioConteudo" class="report-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Recomendações Pendentes &amp; Histórico de Execução do Agente</h2></div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Tarefa</th><th>Status</th><th>Resumo / Recomendação</th><th>Aprovação</th></tr></thead>
+              <tbody id="agHistBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. NOTIFICAÇÕES -->
+      <section id="view-notificacoes" class="view">
+        <div class="card">
+          <div class="card-head">
+            <h2>Central de Notificações</h2>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <select id="nfCat" style="width:auto;">
+                <option value="">Todas categorias</option>
+                <option value="filamento">Filamentos</option>
+                <option value="radar">Radar 3D</option>
+                <option value="rentabilidade">Rentabilidade</option>
+                <option value="relatorio">Relatórios</option>
+                <option value="sistema">Sistema / Ollama</option>
+              </select>
+              <select id="nfPrio" style="width:auto;">
+                <option value="">Todas prioridades</option>
+                <option value="alta">Alta</option>
+                <option value="media">Média</option>
+                <option value="baixa">Baixa</option>
+              </select>
+              <button type="button" class="btn sm" id="btnLerTodas">Marcar todas como lidas</button>
+            </div>
+          </div>
+          <div id="notifList"></div>
+        </div>
+      </section>
+
+      <!-- 8. AUTOMAÇÕES, SERVIDOR & BACKUPS (ADMIN) -->
+      <section id="view-automacoes" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Status do Servidor Local</h2><button type="button" class="btn sm" id="btnRefreshServ">Atualizar</button></div>
+            <div id="servInfo" class="muted" style="line-height:1.7;"></div>
+            <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;" />
+            <div class="card-head" style="margin-bottom:8px;"><h2>Parâmetros de Referência do Negócio</h2></div>
+            <div class="form-grid">
+              <div class="field"><label for="cfgPla">Ref. PLA (R$/kg)</label><input id="cfgPla" type="number" step="1" /></div>
+              <div class="field"><label for="cfgPetg">Ref. PETG (R$/kg)</label><input id="cfgPetg" type="number" step="1" /></div>
+              <div class="field"><label for="cfgMargemMin">Alerta margem mínima (%)</label><input id="cfgMargemMin" type="number" step="1" /></div>
+              <div class="field"><label for="cfgMaoHora">Mão de obra (R$/hora)</label><input id="cfgMaoHora" type="number" step="1" /></div>
+            </div>
+            <button type="button" class="btn primary sm" id="btnSalvarConfigs">Salvar Parâmetros</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Backups do Banco SQLite</h2>
+              <button type="button" class="btn sm success" id="btnCriarBackup">Criar Backup Agora</button>
+            </div>
+            <div class="table-wrap">
+              <table class="tbl"><thead><tr><th>Arquivo</th><th class="num">Tamanho</th><th>Data</th><th></th></tr></thead><tbody id="backupsBody"></tbody></table>
+            </div>
+            <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;" />
+            <div class="card-head" style="margin-bottom:8px;">
+              <h2>Atualizações do Sistema</h2>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="btn sm" id="btnCheckUpdate">Verificar no GitHub</button>
+                <button type="button" class="btn sm primary" id="btnPrepUpdate">Backup Pré-Atualização</button>
+              </div>
+            </div>
+            <div id="updateBox" class="muted" style="font-size:0.83rem; line-height:1.5;">
+              Clique em "Verificar no GitHub" para consultar se existe uma versão mais recente. Nenhuma atualização é instalada sem sua autorização.
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Rotinas Automáticas Agendadas</h2></div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Rotina</th><th>Ativa</th><th>Intervalo (min)</th><th>Última Execução</th><th>Status</th><th></th></tr></thead>
+              <tbody id="autoBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Logs de Auditoria do Sistema</h2></div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Usuário</th><th>Ação</th><th>Recurso</th><th>IP</th><th>Detalhes</th></tr></thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. USUÁRIOS & PERMISSÕES (ADMIN) -->
+      <section id="view-usuarios" class="view">
+        <div class="grid-12">
+          <div class="card">
+            <div class="card-head"><h2>Usuários Cadastrados</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Usuário</th><th>Nome / E-mail</th><th>Perfil</th><th>Status</th><th>Último Login</th><th>Ações</th></tr></thead>
+                <tbody id="usersBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Cadastrar Novo Usuário</h2></div>
+            <form id="novoUserForm">
+              <div class="field"><label for="nuNome">Nome completo</label><input id="nuNome" type="text" required /></div>
+              <div class="field"><label for="nuUser">Nome de usuário</label><input id="nuUser" type="text" required /></div>
+              <div class="field"><label for="nuEmail">E-mail</label><input id="nuEmail" type="email" required /></div>
+              <div class="field"><label for="nuPapel">Nível de acesso</label>
+                <select id="nuPapel">
+                  <option value="OPERADOR">OPERADOR (usa módulos e cadastra produtos)</option>
+                  <option value="CONSULTA">CONSULTA (somente visualização)</option>
+                  <option value="ADMINISTRADOR">ADMINISTRADOR (acesso total)</option>
+                </select>
+              </div>
+              <div class="field"><label for="nuSenha">Senha inicial (mín. 6 caracteres)</label><input id="nuSenha" type="password" required minlength="6" /></div>
+              <button type="submit" class="btn primary">Cadastrar Usuário</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- ==================== BOTÃO FLUTUANTE CHAT IA ==================== -->
+<button type="button" id="chatFab" class="chat-fab hidden">💬 Agente IA</button>
+<div id="chatDrawer" class="chat-drawer hidden">
+  <div class="chat-head">
+    <div>
+      <strong>Assistente IA Local (Ollama)</strong>
+      <div style="font-size:0.75rem; color:#94a3b8;" id="chatSub">Conhece seus dados autorizados</div>
+    </div>
+    <button type="button" id="btnCloseChat" class="btn sm" style="background:transparent; color:#fff; border-color:#475569;">✕</button>
+  </div>
+  <div id="chatMsgs" class="chat-msgs"></div>
+  <form id="chatForm" class="chat-form">
+    <input id="chatInput" type="text" placeholder="Pergunte sobre lucros, filamentos, produtos..." autocomplete="off" />
+    <button type="submit" class="btn primary sm" id="btnSendChat">Enviar</button>
+  </form>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
