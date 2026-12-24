@@ -4,7 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Plataforma 3D Inteligente — Gestão + Agente IA Local</title>
-<link rel="stylesheet" href="/styles.css" />
+<link rel="manifest" href="./manifest.json" />
+<link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
 
@@ -20,6 +21,18 @@
     </div>
 
     <div id="authErr" class="auth-err hidden"></div>
+
+    <div id="serverUrlBox" style="margin-bottom:12px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--soft);">
+      <div class="field" style="margin:0;">
+        <label for="authServerUrl" style="font-size:0.78rem;">Endereço do PC Servidor (HTTPS Túnel ou LAN; deixe vazio no próprio PC)</label>
+        <div style="display:flex; gap:6px; margin-top:4px;">
+          <input id="authServerUrl" type="url" placeholder="https://seu-tunel.trycloudflare.com" style="font-size:0.82rem;" />
+          <button type="button" id="btnSalvarServerUrl" class="btn sm">Conectar</button>
+        </div>
+      </div>
+      <div id="authServerStatus" class="muted" style="font-size:0.75rem; margin-top:5px;">Verificando conexão com o servidor...</div>
+      <button type="button" id="btnEntrarOffline" class="btn sm hidden" style="margin-top:8px; width:100%; justify-content:center; border-color:#f59e0b; color:#b45309;">⚡ PC Servidor offline — Entrar usando Cache deste dispositivo</button>
+    </div>
 
     <!-- Setup do 1º Administrador (exibido apenas na 1ª execução) -->
     <form id="setupForm" class="hidden">
@@ -86,12 +99,21 @@
         <h2 id="pageTitle" class="page-title">Dashboard</h2>
       </div>
       <div class="top-right">
+        <button type="button" id="topSyncPill" class="pill ok" style="cursor:pointer; border:none;" title="Status da sincronização com o PC servidor">🟢 Sincronizado</button>
         <span id="topOllamaPill" class="pill">Ollama...</span>
         <span id="topMarketPill" class="pill">Mercado...</span>
         <span id="topUserPill" class="pill blue">Usuário</span>
         <button type="button" id="btnLogout" class="btn sm">Sair</button>
       </div>
     </header>
+
+    <div id="offlineBanner" class="hidden" style="background:#fef3c7; color:#92400e; border-bottom:1px solid #f59e0b; padding:9px 18px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; font-size:0.84rem;">
+      <span id="offlineBannerTxt">⚡ Servidor principal offline — salvando no cache deste dispositivo.</span>
+      <div style="display:flex; gap:6px;">
+        <button type="button" id="btnSyncAgora" class="btn sm primary">🔄 Sincronizar Agora</button>
+        <button type="button" id="btnConfigServidorTop" class="btn sm">⚙️ Endereço Servidor</button>
+      </div>
+    </div>
 
     <main class="content">
       <!-- 1. DASHBOARD -->
@@ -808,6 +830,7 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/app.js"></script>
+<script src="./offline_sync.js"></script>
+<script src="./app.js"></script>
 </body>
 </html>

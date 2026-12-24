@@ -1,0 +1,1377 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#2563eb" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="Calc 3D" />
+<link rel="manifest" href="./manifest.json" />
+<link rel="icon" type="image/svg+xml" href="./icon.svg" />
+<link rel="apple-touch-icon" href="./icon-192.png" />
+<title>Calculadora 3D — Preço Fácil</title>
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --card: #ffffff;
+    --soft: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --green: #15803d;
+    --green-bg: #f0fdf4;
+    --green-border: #bbf7d0;
+    --red: #b91c1c;
+    --red-bg: #fef2f2;
+    --red-border: #fecaca;
+    --yellow-bg: #fefce8;
+    --yellow-text: #a16207;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 20px 14px 44px;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 16px;
+  }
+  .brand h1 { margin: 0; font-size: 1.48rem; letter-spacing: -0.02em; }
+  .brand p { margin: 3px 0 0; color: var(--muted); font-size: 0.9rem; }
+  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .market-pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 999px;
+    padding: 7px 14px; font-size: 0.82rem; color: var(--muted); cursor: pointer;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04); transition: border-color 0.15s;
+  }
+  .market-pill:hover { border-color: var(--accent); color: var(--text); }
+  .dot-live { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; display: inline-block; }
+
+  .tabs {
+    display: flex; gap: 6px; background: var(--card); padding: 6px;
+    border-radius: 14px; border: 1px solid var(--border);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04); margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    flex: 1; min-width: 115px; border: none; background: transparent; color: var(--muted);
+    font: inherit; font-size: 0.91rem; font-weight: 600; padding: 10px 10px;
+    border-radius: 10px; cursor: pointer; transition: all 0.15s ease;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--soft); }
+  .tab-btn.active { background: var(--accent); color: #ffffff; box-shadow: 0 3px 10px rgba(37, 99, 235, 0.25); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .grid-2 { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; align-items: start; }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 18px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+  }
+  .card + .card { margin-top: 16px; }
+  .step-title {
+    font-size: 0.88rem; font-weight: 700; color: var(--text);
+    margin: 0 0 8px; display: flex; align-items: center; gap: 8px;
+  }
+  .step-num {
+    width: 22px; height: 22px; border-radius: 50%; background: var(--accent-soft);
+    color: var(--accent); font-size: 0.78rem; font-weight: 800;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .step-block { margin-bottom: 18px; }
+  .step-block:last-child { margin-bottom: 0; }
+  .helper { font-size: 0.8rem; color: var(--muted); margin-top: 5px; line-height: 1.35; }
+
+  .channels { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ch-btn {
+    border: 1px solid var(--border); background: var(--soft); color: var(--text);
+    font: inherit; font-size: 0.85rem; font-weight: 600; padding: 8px 12px;
+    border-radius: 10px; cursor: pointer; transition: all 0.15s;
+  }
+  .ch-btn:hover { border-color: var(--accent); }
+  .ch-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+  input[type="text"], input[type="number"], select {
+    width: 100%; background: #ffffff; border: 1.5px solid var(--border); color: var(--text);
+    border-radius: 10px; padding: 10px 12px; font-size: 1rem; font-family: inherit;
+    outline: none; transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+  .big-input { font-size: 1.25rem !important; font-weight: 700; }
+
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 520px) { .row-2 { grid-template-columns: 1fr; } }
+
+  .seg { display: flex; gap: 6px; margin-bottom: 8px; }
+  .seg button {
+    flex: 1; border: 1px solid var(--border); background: var(--soft); color: var(--muted);
+    font: inherit; font-size: 0.84rem; font-weight: 600; padding: 8px; border-radius: 9px; cursor: pointer;
+  }
+  .seg button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    border: 1px solid var(--border); background: #ffffff; color: var(--muted);
+    font: inherit; font-size: 0.8rem; font-weight: 600; padding: 5px 11px;
+    border-radius: 999px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+
+  .price-hero {
+    background: var(--green-bg); border: 1.5px solid var(--green-border);
+    border-radius: 14px; padding: 18px; text-align: center; margin-bottom: 14px;
+  }
+  .price-hero.error { background: var(--red-bg); border-color: var(--red-border); }
+  .price-hero-label {
+    font-size: 0.8rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--green);
+  }
+  .price-hero.error .price-hero-label { color: var(--red); }
+  .price-hero-val {
+    font-size: 2.5rem; font-weight: 800; color: var(--green);
+    margin: 4px 0; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+  }
+  .price-hero.error .price-hero-val { color: var(--red); font-size: 1.5rem; }
+  .price-hero-sub { font-size: 0.85rem; color: #166534; }
+  .price-hero.error .price-hero-sub { color: var(--red); }
+
+  .mini-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  .stat { background: var(--soft); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+  .stat-label { font-size: 0.78rem; color: var(--muted); }
+  .stat-val { font-size: 1.14rem; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .stat.good .stat-val { color: var(--green); }
+
+  .month-box {
+    background: var(--soft); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: center; gap: 10px; margin-bottom: 14px;
+  }
+  .month-inline { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--muted); flex-wrap: wrap; }
+  .month-inline input { width: 72px; padding: 5px 8px; font-size: 0.9rem; font-weight: 700; text-align: center; }
+  .month-val { font-size: 1.15rem; font-weight: 800; color: var(--green); }
+
+  details {
+    border: 1px solid var(--border); border-radius: 12px; background: var(--soft);
+    padding: 10px 14px; margin-top: 12px;
+  }
+  summary {
+    cursor: pointer; font-weight: 600; font-size: 0.88rem; color: var(--text);
+    list-style: none; display: flex; justify-content: space-between; align-items: center;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "▾"; color: var(--muted); font-size: 1rem; }
+  details[open] summary::after { content: "▴"; }
+  .details-body { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+
+  .cost-list { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  .cost-list td { padding: 6px 2px; border-bottom: 1px solid var(--border); }
+  .cost-list tr:last-child td { border-bottom: none; font-weight: 700; padding-top: 8px; }
+  .cost-list td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+
+  .field-sm { margin-bottom: 10px; }
+  .field-sm label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .check-line {
+    display: flex; align-items: center; gap: 8px; font-size: 0.85rem; color: var(--text);
+    margin: 8px 0; cursor: pointer;
+  }
+  .check-line input { width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
+
+  .save-bar { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .save-bar input { flex: 1; min-width: 150px; font-size: 0.9rem; padding: 9px 11px; }
+  .btn-primary {
+    border: none; background: var(--accent); color: #ffffff; font: inherit;
+    font-size: 0.9rem; font-weight: 600; padding: 10px 16px; border-radius: 10px;
+    cursor: pointer; transition: opacity 0.15s;
+  }
+  .btn-primary:hover { opacity: 0.92; }
+  .btn-soft {
+    border: 1px solid var(--border); background: #ffffff; color: var(--text); font: inherit;
+    font-size: 0.84rem; font-weight: 600; padding: 7px 12px; border-radius: 9px; cursor: pointer;
+  }
+  .btn-soft:hover { border-color: var(--accent); color: var(--accent); }
+
+  .table-wrap { overflow-x: auto; }
+  table.clean { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  table.clean th, table.clean td { padding: 11px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+  table.clean th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  table.clean tr.highlight { background: var(--accent-soft); }
+
+  .sim-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 10px; }
+  .sim-row input { max-width: 180px; font-size: 1.15rem; font-weight: 700; }
+  .sim-answer {
+    flex: 1; min-width: 240px; padding: 12px 15px; border-radius: 12px;
+    font-size: 0.94rem; font-weight: 600; border: 1px solid var(--border); background: var(--soft);
+  }
+  .sim-answer.ok { background: var(--green-bg); border-color: var(--green-border); color: var(--green); }
+  .sim-answer.loss { background: var(--red-bg); border-color: var(--red-border); color: var(--red); }
+
+  .mkt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 12px; }
+  .mkt-box { background: var(--soft); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .mkt-label { font-size: 0.78rem; color: var(--muted); font-weight: 600; }
+  .mkt-val { font-size: 1.25rem; font-weight: 800; margin-top: 4px; }
+  .mkt-sub { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: #0f172a; color: #ffffff;
+    padding: 11px 16px; border-radius: 10px; font-size: 0.88rem; font-weight: 500;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.25); opacity: 0; pointer-events: none; transition: opacity 0.2s;
+    z-index: 999;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Calculadora 3D</h1>
+      <p>Coloque o peso da peça e descubra na hora por quanto vender</p>
+    </div>
+    <div class="header-right">
+      <a href="./plataforma/" class="btn-primary" style="text-decoration:none; padding:7px 13px; font-size:0.82rem; display:inline-flex; align-items:center; gap:5px;">🚀 Plataforma 3D Completa</a>
+      <button type="button" class="btn-primary" id="btnInstalar" style="display:none; padding:7px 13px; font-size:0.82rem;">Instalar App</button>
+      <button type="button" class="market-pill" id="btnPillMercado" title="Ver valores atuais do mercado">
+        <span class="dot-live"></span>
+        <span id="pillMercadoTexto">Carregando valores...</span>
+      </button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="tabCalcular">1. Calcular Preço</button>
+    <button type="button" class="tab-btn" data-tab="tabComparar">2. Comparar Sites</button>
+    <button type="button" class="tab-btn" data-tab="tabHistorico">3. Histórico e Mercado</button>
+  </nav>
+
+  <!-- ABA 1: CALCULAR PREÇO -->
+  <section id="tabCalcular" class="tab-panel active">
+    <div class="grid-2">
+      <div class="card">
+        <div class="step-block">
+          <div class="step-title"><span class="step-num">1</span> Onde você vai vender?</div>
+          <div class="channels" id="channelsBar"></div>
+          <div class="helper" id="channelDesc">As taxas oficiais do site são calculadas automaticamente.</div>
+        </div>
+
+        <div class="step-block">
+          <div class="step-title"><span class="step-num">2</span> Qual impressora vai fazer a peça?</div>
+          <div class="channels" id="printersBar"></div>
+          <div class="helper" id="printerDesc">Consumo médio real imprimindo em PLA.</div>
+        </div>
+
+        <div class="step-block">
+          <div class="step-title"><span class="step-num">3</span> Peso e tempo da peça</div>
+          <div class="row-2">
+            <div>
+              <label for="gramas" style="display:block; font-size:0.8rem; color:var(--muted); margin-bottom:4px; font-weight:600;">Peso (em gramas)</label>
+              <input id="gramas" class="big-input" type="number" step="1" min="0" inputmode="decimal" placeholder="Ex.: 100" />
+            </div>
+            <div>
+              <label for="tempo_horas" style="display:block; font-size:0.8rem; color:var(--muted); margin-bottom:4px; font-weight:600;">Tempo (em horas)</label>
+              <input id="tempo_horas" class="big-input" type="number" step="0.25" min="0" inputmode="decimal" placeholder="Ex.: 2" />
+            </div>
+          </div>
+          <div class="helper">Esses dois dados aparecem no fatiador (Bambu Studio, Orca, Cura).</div>
+        </div>
+
+        <div class="step-block">
+          <div class="step-title"><span class="step-num">4</span> Quanto paga no rolo de 1 kg de filamento? (R$)</div>
+          <input id="preco_kg" type="number" step="1" min="0" inputmode="decimal" placeholder="Ex.: 95" />
+          <div class="helper">Média no Brasil hoje: R$ 80 a R$ 130 (PLA comum).</div>
+        </div>
+
+        <div class="step-block">
+          <div class="step-title"><span class="step-num">5</span> Quanto quer ganhar em cada peça?</div>
+          <div class="seg">
+            <button type="button" id="btnModoMargem" class="active">Em porcentagem (%)</button>
+            <button type="button" id="btnModoLucro">Em reais (R$)</button>
+          </div>
+          <div id="wrapMetaMargem">
+            <input id="margem_desejada_pct" type="number" step="1" min="0" max="99" inputmode="decimal" />
+            <div class="chips">
+              <button type="button" class="chip" data-margem="20">20%</button>
+              <button type="button" class="chip" data-margem="30">30% (recomendado)</button>
+              <button type="button" class="chip" data-margem="40">40%</button>
+              <button type="button" class="chip" data-margem="50">50%</button>
+            </div>
+          </div>
+          <div id="wrapMetaLucro" style="display:none;">
+            <input id="lucro_desejado_reais" type="number" step="0.5" min="0" inputmode="decimal" />
+            <div class="chips">
+              <button type="button" class="chip" data-lucro="5">R$ 5</button>
+              <button type="button" class="chip" data-lucro="10">R$ 10</button>
+              <button type="button" class="chip" data-lucro="15">R$ 15</button>
+              <button type="button" class="chip" data-lucro="25">R$ 25</button>
+              <button type="button" class="chip" data-lucro="50">R$ 50</button>
+            </div>
+          </div>
+        </div>
+
+        <details id="detalhesAvancados">
+          <summary>Ajustar custos extras (embalagem, imposto, luz, afiliado)</summary>
+          <div class="details-body">
+            <div class="row-2">
+              <div class="field-sm">
+                <label for="embalagem">Embalagem / etiqueta (R$)</label>
+                <input id="embalagem" type="number" step="0.10" min="0" inputmode="decimal" />
+              </div>
+              <div class="field-sm">
+                <label for="imposto_pct">Imposto sobre venda (%) — MEI use 0</label>
+                <input id="imposto_pct" type="number" step="0.5" min="0" max="99" inputmode="decimal" />
+              </div>
+              <div class="field-sm">
+                <label for="depreciacao">Manutenção da impressora (R$)</label>
+                <input id="depreciacao" type="number" step="0.10" min="0" inputmode="decimal" />
+              </div>
+              <div class="field-sm">
+                <label for="perdas">Reserva para falhas (R$)</label>
+                <input id="perdas" type="number" step="0.10" min="0" inputmode="decimal" />
+              </div>
+              <div class="field-sm">
+                <label for="outros">Outros gastos por peça (R$)</label>
+                <input id="outros" type="number" step="0.10" min="0" inputmode="decimal" />
+              </div>
+            </div>
+
+            <div id="boxOpcoesShopee" style="display:none; margin-top:6px;">
+              <label class="check-line">
+                <input id="shopee_cpf_alto_volume" type="checkbox" />
+                <span>Vendo no CPF com mais de 450 pedidos em 90 dias (+R$ 3,00/item)</span>
+              </label>
+            </div>
+
+            <div id="boxOpcoesTiktok" style="display:none; margin-top:6px;">
+              <label class="check-line">
+                <input id="tiktok_programa_frete" type="checkbox" />
+                <span>Programa de Frete do TikTok Shop (+6%, teto R$ 50 — padrão)</span>
+              </label>
+              <div class="field-sm" style="margin-top:6px;">
+                <label for="tiktok_afiliado_pct">Comissão de afiliado / criador TikTok (%) — opcional</label>
+                <input id="tiktok_afiliado_pct" type="number" step="0.5" min="0" max="99" inputmode="decimal" />
+              </div>
+            </div>
+
+            <div id="boxTaxasManuais" style="display:none; margin-top:8px;">
+              <div class="row-2">
+                <div class="field-sm">
+                  <label for="comissao_pct">Comissão do site (%)</label>
+                  <input id="comissao_pct" type="number" step="0.5" min="0" max="99" inputmode="decimal" />
+                </div>
+                <div class="field-sm">
+                  <label for="taxa_fixa">Taxa fixa por venda (R$)</label>
+                  <input id="taxa_fixa" type="number" step="0.10" min="0" inputmode="decimal" />
+                </div>
+              </div>
+            </div>
+
+            <label class="check-line" style="margin-top:10px;">
+              <input id="energia_auto" type="checkbox" />
+              <span>Calcular conta de luz automaticamente (Watts × horas × kWh)</span>
+            </label>
+            <div id="boxEnergiaAuto" class="row-2">
+              <div class="field-sm">
+                <label for="potencia_watts">Potência média da impressora (W)</label>
+                <input id="potencia_watts" type="number" step="5" min="0" inputmode="decimal" />
+              </div>
+              <div class="field-sm">
+                <label for="tarifa_base_kwh">Valor do kWh na sua conta (R$)</label>
+                <input id="tarifa_base_kwh" type="number" step="0.01" min="0" inputmode="decimal" />
+              </div>
+            </div>
+            <div id="boxEnergiaManual" class="field-sm" style="display:none;">
+              <label for="energia_manual">Gasto de luz por peça (R$)</label>
+              <input id="energia_manual" type="number" step="0.05" min="0" inputmode="decimal" />
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="price-hero" id="priceHero">
+          <div class="price-hero-label" id="heroLabel">Preço sugerido para anunciar</div>
+          <div class="price-hero-val" id="heroPreco">—</div>
+          <div class="price-hero-sub" id="heroSub">Calculando...</div>
+        </div>
+
+        <div class="mini-stats">
+          <div class="stat good">
+            <div class="stat-label">Sobra no seu bolso (por peça)</div>
+            <div class="stat-val" id="resLucro">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Gasto total (fazer + taxas)</div>
+            <div class="stat-val" id="resCusto">—</div>
+          </div>
+        </div>
+
+        <div class="month-box">
+          <div class="month-inline">
+            <span>Se vender</span>
+            <input id="quantidade" type="number" step="1" min="0" inputmode="numeric" />
+            <span>peças/mês, seu lucro será:</span>
+          </div>
+          <div class="month-val" id="resLucroMes">—</div>
+        </div>
+
+        <details>
+          <summary>Ver para onde vai cada real desta venda</summary>
+          <div class="details-body">
+            <table class="cost-list">
+              <tr><td>Filamento usado (<span id="detGramas">0</span> g)</td><td id="detFilamento">—</td></tr>
+              <tr><td>Conta de luz (<span id="detLuzInfo">—</span>)</td><td id="detEnergia">—</td></tr>
+              <tr><td>Taxa fixa do site</td><td id="detTaxaFixa">—</td></tr>
+              <tr><td>Comissão do site (<span id="detComPct">0%</span>)</td><td id="detComissao">—</td></tr>
+              <tr id="detRowFrete" style="display:none;"><td>Programa de Frete TikTok (6%)</td><td id="detFrete">—</td></tr>
+              <tr id="detRowAfiliado" style="display:none;"><td>Comissão de afiliado (<span id="detAfilPct">0%</span>)</td><td id="detAfiliado">—</td></tr>
+              <tr><td>Imposto (<span id="detImpPct">0%</span>)</td><td id="detImposto">—</td></tr>
+              <tr><td>Embalagem, manutenção e falhas</td><td id="detOutros">—</td></tr>
+              <tr><td>Preço mínimo só para empatar (lucro zero)</td><td id="detEmpate">—</td></tr>
+            </table>
+          </div>
+        </details>
+
+        <div class="save-bar">
+          <input id="nome_peca" type="text" placeholder="Nome da peça (ex.: Vaso 3D)" />
+          <button type="button" class="btn-primary" id="btnSalvar">Salvar cálculo</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ABA 2: COMPARAR SITES -->
+  <section id="tabComparar" class="tab-panel">
+    <div class="card">
+      <div class="step-title" style="font-size:1.02rem; margin-bottom:4px;">Por quanto anunciar esta peça em cada site</div>
+      <div class="helper" id="compResumo" style="margin-bottom:14px;">Mesmo peso e mesma meta de lucro em todos os canais.</div>
+      <div class="table-wrap">
+        <table class="clean">
+          <thead>
+            <tr>
+              <th>Site / Canal</th>
+              <th>Anunciar por (,90)</th>
+              <th>Mínimo exato</th>
+              <th>Sobra no bolso</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="compBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="step-title" style="font-size:1.02rem; margin-bottom:4px;">E se eu quiser cobrar outro valor?</div>
+      <div class="helper">Teste qualquer preço (ex.: o preço de um concorrente) para ver se dá lucro ou prejuízo no site escolhido.</div>
+      <div class="sim-row">
+        <div>
+          <label for="precoSimular" style="display:block; font-size:0.78rem; color:var(--muted); font-weight:600; margin-bottom:4px;">Se eu cobrar (R$):</label>
+          <input id="precoSimular" type="number" step="0.10" min="0" inputmode="decimal" placeholder="Ex.: 29,90" />
+        </div>
+        <div class="sim-answer" id="simResultado">Digite um preço ao lado para simular.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ABA 3: HISTÓRICO E MERCADO -->
+  <section id="tabHistorico" class="tab-panel">
+    <div class="card">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+        <div>
+          <div class="step-title" style="font-size:1.02rem; margin:0;">Valores atuais do mercado</div>
+          <div class="helper" id="mktStatus">Dólar e IPCA atualizados automaticamente pela internet.</div>
+        </div>
+        <button type="button" class="btn-soft" id="btnAtualizar">Atualizar valores de hoje</button>
+      </div>
+      <div class="mkt-grid">
+        <div class="mkt-box">
+          <div class="mkt-label">Bandeira da conta de luz (ANEEL)</div>
+          <select id="bandeiraSelect" style="margin-top:6px; font-weight:700; padding:7px 10px;">
+            <option value="verde">Verde (+R$ 0,00/kWh)</option>
+            <option value="amarela">Amarela (+R$ 0,01885/kWh)</option>
+            <option value="vermelha1">Vermelha 1 (+R$ 0,04463/kWh)</option>
+            <option value="vermelha2">Vermelha 2 (+R$ 0,07877/kWh)</option>
+          </select>
+          <div class="mkt-sub" id="indBandeiraSub">Ajuste rápido se a bandeira mudar no mês.</div>
+        </div>
+        <div class="mkt-box">
+          <div class="mkt-label">Dólar hoje (USD/BRL)</div>
+          <div class="mkt-val" id="indDolar">—</div>
+          <div class="mkt-sub" id="indDolarSub">Referência para peças e filamentos importados</div>
+        </div>
+        <div class="mkt-box">
+          <div class="mkt-label">Inflação (IPCA)</div>
+          <div class="mkt-val" id="indIpca">—</div>
+          <div class="mkt-sub" id="indSelicSub">—</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="step-title" style="font-size:1.02rem; margin-bottom:4px;">Consumo de luz das suas impressoras (tarifa de hoje)</div>
+      <div class="helper" id="impCompResumo" style="margin-bottom:10px;">Calculado com a tarifa configurada + bandeira selecionada.</div>
+      <div class="table-wrap">
+        <table class="clean">
+          <thead>
+            <tr>
+              <th>Impressora</th><th>Consumo médio (PLA)</th><th>Pico / Fonte</th><th>Custo por 1 hora</th><th>Custo por 10 horas</th>
+            </tr>
+          </thead>
+          <tbody id="impCompBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px;">
+        <div class="step-title" style="font-size:1.02rem; margin:0;">Meus cálculos salvos (neste aparelho)</div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn-soft" id="btnExportarCsv">Exportar CSV</button>
+          <button type="button" class="btn-soft" id="btnLimparHist">Limpar</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="clean">
+          <thead>
+            <tr>
+              <th>Data</th><th>Peça</th><th>Site</th><th>Preço cobrado</th><th>Lucro/peça</th><th>Lucro/mês</th>
+            </tr>
+          </thead>
+          <tbody id="histBody">
+            <tr><td colspan="6" style="color:var(--muted);">Nenhum cálculo salvo ainda. Use o botão "Salvar cálculo" na primeira aba.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* ============================================================================
+ * Calculadora 3D — Versão Universal Standalone (PC + Celular + PWA Offline)
+ * ============================================================================ */
+
+const STORAGE_PARAMS = "calc3d_params_v2";
+const STORAGE_HIST = "calc3d_hist_v2";
+const STORAGE_MKT = "calc3d_mkt_v2";
+const CACHE_MS = 6 * 60 * 60 * 1000;
+
+const BANDEIRAS_ANEEL = {
+  verde:     { nome: "Verde",      adicional_kwh: 0.0 },
+  amarela:   { nome: "Amarela",    adicional_kwh: 0.01885 },
+  vermelha1: { nome: "Vermelha 1", adicional_kwh: 0.04463 },
+  vermelha2: { nome: "Vermelha 2", adicional_kwh: 0.07877 },
+};
+
+const PRESETS_MARKETPLACE = {
+  shopee_2026: {
+    label: "Shopee",
+    modo_shopee_auto: true, shopee_cpf_alto_volume: false,
+    modo_tiktok_auto: false, tiktok_programa_frete: false, tiktok_afiliado_pct: 0,
+    comissao_pct: 20.0, taxa_fixa: 4.50,
+    desc: "Shopee: taxas 2026 calculadas automaticamente conforme o preço da peça.",
+  },
+  tiktok_shop_2026: {
+    label: "TikTok Shop",
+    modo_shopee_auto: false, shopee_cpf_alto_volume: false,
+    modo_tiktok_auto: true, tiktok_programa_frete: true, tiktok_afiliado_pct: 0,
+    comissao_pct: 10.0, taxa_fixa: 4.00,
+    desc: "TikTok Shop: taxas 2026 (< R$ 50 ou ≥ R$ 50) + frete 6% calculados automaticamente.",
+  },
+  ml_classico_2026: {
+    label: "Mercado Livre",
+    modo_shopee_auto: false, shopee_cpf_alto_volume: false,
+    modo_tiktok_auto: false, tiktok_programa_frete: false, tiktok_afiliado_pct: 0,
+    comissao_pct: 12.0, taxa_fixa: 6.50,
+    desc: "Mercado Livre Clássico: ~12% + R$ 6,50 (você pode ajustar nos custos extras).",
+  },
+  ml_premium_2026: {
+    label: "ML Sem Juros",
+    modo_shopee_auto: false, shopee_cpf_alto_volume: false,
+    modo_tiktok_auto: false, tiktok_programa_frete: false, tiktok_afiliado_pct: 0,
+    comissao_pct: 17.0, taxa_fixa: 6.50,
+    desc: "Mercado Livre Sem Juros (Premium): ~17% + R$ 6,50 (ajustável nos custos extras).",
+  },
+  venda_direta: {
+    label: "Venda Direta (Pix)",
+    modo_shopee_auto: false, shopee_cpf_alto_volume: false,
+    modo_tiktok_auto: false, tiktok_programa_frete: false, tiktok_afiliado_pct: 0,
+    comissao_pct: 0.0, taxa_fixa: 0.00,
+    desc: "Venda Direta (Pix/WhatsApp): sem comissão de marketplace.",
+  },
+};
+
+const PRESETS_IMPRESSORA = {
+  anycubic_kobra_x: { nome: "Anycubic Kobra X", potencia_watts: 110, pico_watts: 1450 },
+  creality_ender_3: { nome: "Creality Ender 3", potencia_watts: 125, pico_watts: 350 },
+  personalizada:    { nome: "Outra",            potencia_watts: 150, pico_watts: 350 },
+};
+
+const DEFAULT_PARAMS = {
+  nome_peca: "Peça 3D Padrão",
+  preset: "shopee_2026",
+  impressora: "anycubic_kobra_x",
+  modo_shopee_auto: true,
+  shopee_cpf_alto_volume: false,
+  modo_tiktok_auto: false,
+  tiktok_programa_frete: true,
+  tiktok_afiliado_pct: 0.0,
+  preco: 40.90,
+  gramas: 100.0,
+  tempo_horas: 3.0,
+  preco_kg: 95.0,
+  embalagem: 1.00,
+  outros: 0.00,
+  taxa_fixa: 4.50,
+  comissao_pct: 20.0,
+  imposto_pct: 10.0,
+  energia_auto: true,
+  potencia_watts: 110.0,
+  tarifa_base_kwh: 0.95,
+  energia_manual: 0.30,
+  depreciacao: 0.50,
+  perdas: 0.20,
+  quantidade: 50,
+  modo_alvo_preco: "margem",
+  margem_desejada_pct: 30.0,
+  lucro_desejado_reais: 10.0,
+  bandeira_id: "verde",
+};
+
+const DEFAULT_INDICADORES = {
+  dolar_brl: 5.75,
+  dolar_variacao_pct: 0.0,
+  ipca_pct: 4.82,
+  selic_pct: 13.75,
+  cdi_pct: 13.65,
+  atualizado_em: "Referência local",
+  ts: 0,
+};
+
+const BRL = v => (v == null || !isFinite(v)) ? "—" : v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const PCT = v => (v == null || !isFinite(v)) ? "—" : v.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + "%";
+
+/* ---------------- Motor Matemático (Paridade 100% com o Python) ---------------- */
+
+function tarifasShopee2026(preco, cpfAltoVolume) {
+  const addCpf = cpfAltoVolume ? 3.00 : 0.0;
+  if (preco < 9.00)   return { com: 0.50, tx: addCpf,        desc: "Abaixo de R$ 9,00 (50%)" };
+  if (preco <= 79.99) return { com: 0.20, tx: 4.50 + addCpf, desc: "Até R$ 79,99 (20% + R$ 4,50)" };
+  if (preco <= 99.99) return { com: 0.14, tx: 16.00 + addCpf,desc: "R$ 80 a R$ 99,99 (14% + R$ 16,00)" };
+  if (preco <= 199.99)return { com: 0.14, tx: 20.00 + addCpf,desc: "R$ 100 a R$ 199,99 (14% + R$ 20,00)" };
+  return                     { com: 0.14, tx: 26.00 + addCpf,desc: "A partir de R$ 200 (14% + R$ 26,00)" };
+}
+
+function tarifasTiktok2026(preco, progFrete, afilPct) {
+  const com = preco < 50.00 ? 0.10 : 0.06;
+  const tx  = preco < 50.00 ? 4.00 : 6.00;
+  let desc  = preco < 50.00 ? "TikTok < R$ 50,00 (10% + R$ 4,00)" : "TikTok ≥ R$ 50,00 (6% + R$ 6,00)";
+  const valorFrete = progFrete ? Math.min(preco * 0.06, 50.00) : 0.0;
+  const valorAfil  = preco * (afilPct / 100.0);
+  if (progFrete) desc += " + Frete 6%";
+  return { com, tx, valorFrete, valorAfil, desc };
+}
+
+function resolverPrecoAlvoShopee(custoBase, impostoFrac, margemFrac, cpfAltoVolume) {
+  const addCpf = cpfAltoVolume ? 3.00 : 0.0;
+  const faixas = [
+    [0.01,   8.99,     0.50, addCpf],
+    [9.00,   79.99,    0.20, 4.50 + addCpf],
+    [80.00,  99.99,    0.14, 16.00 + addCpf],
+    [100.00, 199.99,   0.14, 20.00 + addCpf],
+    [200.00, Infinity, 0.14, 26.00 + addCpf],
+  ];
+  const cands = [];
+  for (const [pMin, pMax, comF, txF] of faixas) {
+    const denom = 1.0 - comF - impostoFrac - margemFrac;
+    if (denom <= 0) continue;
+    const pTest = Math.max((custoBase + txF) / denom, pMin);
+    if (pTest <= pMax + 1e-9) {
+      const lucro = pTest * (1.0 - comF - impostoFrac) - (custoBase + txF);
+      if (lucro >= pTest * margemFrac - 1e-6) cands.push(pTest);
+    }
+  }
+  return cands.length ? Math.min(...cands) : null;
+}
+
+function resolverPrecoAlvoTiktok(custoBase, impostoFrac, margemFrac, progFrete, afilFrac) {
+  const fretePct = progFrete ? 0.06 : 0.0;
+  const freteTeto = progFrete ? 50.00 : 0.0;
+  const faixas = [
+    [0.01,   49.99,    0.10 + afilFrac + fretePct, 4.00],
+    [50.00,  833.33,   0.06 + afilFrac + fretePct, 6.00],
+    [833.34, Infinity, 0.06 + afilFrac,            6.00 + freteTeto],
+  ];
+  const cands = [];
+  for (const [pMin, pMax, comF, txF] of faixas) {
+    const denom = 1.0 - comF - impostoFrac - margemFrac;
+    if (denom <= 0) continue;
+    const pTest = Math.max((custoBase + txF) / denom, pMin);
+    if (pTest <= pMax + 1e-9) {
+      const lucro = pTest * (1.0 - comF - impostoFrac) - (custoBase + txF);
+      if (lucro >= pTest * margemFrac - 1e-6) cands.push(pTest);
+    }
+  }
+  return cands.length ? Math.min(...cands) : null;
+}
+
+function arredondarComercial(preco) {
+  if (!isFinite(preco) || preco <= 0) return 0;
+  const inteiro = Math.floor(preco);
+  const cand = inteiro + 0.90;
+  return Number((cand >= preco - 1e-6 ? cand : inteiro + 1.90).toFixed(2));
+}
+
+function calcularMetricas(params) {
+  const preco = Number(params.preco) || 0;
+  const gramas = Number(params.gramas) || 0;
+  const precoKg = Number(params.preco_kg) || 0;
+  const embalagem = Number(params.embalagem) || 0;
+  const outros = Number(params.outros) || 0;
+  const impostoPct = Number(params.imposto_pct) || 0;
+  const depreciacao = Number(params.depreciacao) || 0;
+  const perdas = Number(params.perdas) || 0;
+  const quantidade = Math.max(0, Math.round(Number(params.quantidade) || 0));
+
+  const band = BANDEIRAS_ANEEL[params.bandeira_id] || BANDEIRAS_ANEEL.verde;
+  const tarifaBase = Number(params.tarifa_base_kwh) || 0.95;
+  const tarifaEfetiva = tarifaBase + band.adicional_kwh;
+  const potW = Number(params.potencia_watts) || 110;
+  const horas = Number(params.tempo_horas) || 0;
+  const energia = params.energia_auto ? (potW / 1000.0) * horas * tarifaEfetiva : (Number(params.energia_manual) || 0);
+
+  const modoTiktok = !!params.modo_tiktok_auto;
+  const modoShopee = !!params.modo_shopee_auto && !modoTiktok;
+  const shopeeCpf = !!params.shopee_cpf_alto_volume;
+  const tiktokFrete = params.tiktok_programa_frete !== false;
+  const tiktokAfilPct = modoTiktok ? (Number(params.tiktok_afiliado_pct) || 0) : 0;
+
+  let comissao = 0, comissaoPct = 0, taxaFixa = 0, valorFreteTiktok = 0, valorAfiliado = 0, faixaDesc = "";
+  if (modoTiktok) {
+    const t = tarifasTiktok2026(preco, tiktokFrete, tiktokAfilPct);
+    comissao = t.com; comissaoPct = comissao * 100; taxaFixa = t.tx;
+    valorFreteTiktok = t.valorFrete; valorAfiliado = t.valorAfil; faixaDesc = t.desc;
+  } else if (modoShopee) {
+    const s = tarifasShopee2026(preco, shopeeCpf);
+    comissao = s.com; comissaoPct = comissao * 100; taxaFixa = s.tx; faixaDesc = s.desc;
+  } else {
+    comissaoPct = Number(params.comissao_pct) || 0;
+    comissao = comissaoPct / 100.0;
+    taxaFixa = Number(params.taxa_fixa) || 0;
+  }
+
+  const imposto = impostoPct / 100.0;
+  const custoFilamento = (gramas / 1000.0) * precoKg;
+  const valorComissao = preco * comissao;
+  const valorImposto = preco * imposto;
+  const outrosOp = embalagem + outros + energia + depreciacao + perdas;
+  const custoVarSemTaxas = custoFilamento + outrosOp;
+  const custos = custoVarSemTaxas + taxaFixa + valorComissao + valorFreteTiktok + valorAfiliado + valorImposto;
+  const lucroUnit = preco - custos;
+  const lucroMensal = lucroUnit * quantidade;
+  const margemPct = preco > 0 ? (lucroUnit / preco) * 100.0 : null;
+
+  let precoEquilibrio = null;
+  if (modoTiktok) {
+    precoEquilibrio = resolverPrecoAlvoTiktok(custoVarSemTaxas, imposto, 0, tiktokFrete, tiktokAfilPct / 100.0);
+  } else if (modoShopee) {
+    precoEquilibrio = resolverPrecoAlvoShopee(custoVarSemTaxas, imposto, 0, shopeeCpf);
+  } else {
+    const d = 1.0 - comissao - imposto;
+    precoEquilibrio = d > 0 ? (taxaFixa + custoVarSemTaxas) / d : null;
+  }
+
+  return {
+    preco, quantidade, custo_filamento: custoFilamento, energia, tarifa_efetiva_kwh: tarifaEfetiva,
+    embalagem_e_demais: outrosOp, taxa_fixa: taxaFixa, comissao_pct: comissaoPct, imposto_pct: impostoPct,
+    valor_comissao: valorComissao, valor_frete_tiktok: valorFreteTiktok, valor_afiliado: valorAfiliado,
+    tiktok_afiliado_pct: tiktokAfilPct, valor_imposto: valorImposto, custos,
+    lucro_unitario: lucroUnit, lucro_mensal: lucroMensal, margem_pct: margemPct,
+    preco_equilibrio: precoEquilibrio, faixa_marketplace_desc: faixaDesc,
+    modo_shopee_auto: modoShopee, modo_tiktok_auto: modoTiktok,
+  };
+}
+
+function precificarParaCanal(paramsCanal) {
+  const modoAlvo = paramsCanal.modo_alvo_preco || "margem";
+  const margemAlvoPct = Number(paramsCanal.margem_desejada_pct) || 0;
+  const lucroAlvoReais = Number(paramsCanal.lucro_desejado_reais) || 0;
+  const mFrac = modoAlvo === "margem" ? margemAlvoPct / 100.0 : 0.0;
+  const extraLucro = modoAlvo === "lucro_reais" ? lucroAlvoReais : 0.0;
+
+  const base = calcularMetricas(Object.assign({}, paramsCanal, { preco: 0 }));
+  const custoAlvo = base.custo_filamento + base.embalagem_e_demais + extraLucro;
+  const impostoFrac = (Number(paramsCanal.imposto_pct) || 0) / 100.0;
+  const modoTiktok = !!paramsCanal.modo_tiktok_auto;
+  const modoShopee = !!paramsCanal.modo_shopee_auto && !modoTiktok;
+
+  let precoExato = null;
+  if (modoTiktok) {
+    precoExato = resolverPrecoAlvoTiktok(
+      custoAlvo, impostoFrac, mFrac,
+      paramsCanal.tiktok_programa_frete !== false,
+      (Number(paramsCanal.tiktok_afiliado_pct) || 0) / 100.0
+    );
+  } else if (modoShopee) {
+    precoExato = resolverPrecoAlvoShopee(custoAlvo, impostoFrac, mFrac, !!paramsCanal.shopee_cpf_alto_volume);
+  } else {
+    const denom = 1.0 - ((Number(paramsCanal.comissao_pct) || 0) / 100.0) - impostoFrac - mFrac;
+    precoExato = denom > 0 ? (custoAlvo + (Number(paramsCanal.taxa_fixa) || 0)) / denom : null;
+  }
+
+  if (precoExato == null || !isFinite(precoExato)) {
+    return { viavel: false, motivo: "Meta inviável com as taxas e impostos atuais (diminua a margem ou imposto)." };
+  }
+
+  precoExato = Number(precoExato.toFixed(2));
+  const atinge = m => modoAlvo === "margem"
+    ? (m.margem_pct != null && m.margem_pct >= margemAlvoPct - 0.05)
+    : (m.lucro_unitario >= lucroAlvoReais - 0.01);
+
+  let mEx = calcularMetricas(Object.assign({}, paramsCanal, { preco: precoExato }));
+  if (!atinge(mEx)) {
+    precoExato = Number((precoExato + 0.01).toFixed(2));
+    mEx = calcularMetricas(Object.assign({}, paramsCanal, { preco: precoExato }));
+  }
+
+  let precoCom = arredondarComercial(precoExato);
+  let mCom = calcularMetricas(Object.assign({}, paramsCanal, { preco: precoCom }));
+  let tries = 0;
+  while (!atinge(mCom) && tries < 40) {
+    precoCom = Number((precoCom + 1.00).toFixed(2));
+    mCom = calcularMetricas(Object.assign({}, paramsCanal, { preco: precoCom }));
+    tries++;
+  }
+  return { viavel: true, preco_sugerido: precoExato, preco_comercial: precoCom, metricas: mEx, metricas_comercial: mCom };
+}
+
+function calcularPrecoPorPeso(params) {
+  const atual = precificarParaCanal(params);
+  const comparativo = Object.keys(PRESETS_MARKETPLACE).map(cid => {
+    const p = PRESETS_MARKETPLACE[cid];
+    const pCanal = Object.assign({}, params, {
+      preset: cid,
+      modo_shopee_auto: p.modo_shopee_auto,
+      shopee_cpf_alto_volume: cid === "shopee_2026" ? !!params.shopee_cpf_alto_volume : false,
+      modo_tiktok_auto: p.modo_tiktok_auto,
+      tiktok_programa_frete: cid === "tiktok_shop_2026" ? (params.tiktok_programa_frete !== false) : false,
+      tiktok_afiliado_pct: cid === "tiktok_shop_2026" ? (Number(params.tiktok_afiliado_pct) || 0) : 0,
+      comissao_pct: p.comissao_pct,
+      taxa_fixa: p.taxa_fixa,
+    });
+    const r = precificarParaCanal(pCanal);
+    return {
+      preset_id: cid,
+      viavel: r.viavel,
+      preco_sugerido: r.preco_sugerido,
+      preco_comercial: r.preco_comercial,
+      lucro_unitario: r.metricas ? r.metricas.lucro_unitario : null,
+      margem_pct: r.metricas ? r.metricas.margem_pct : null,
+    };
+  });
+  return { gramas: Number(params.gramas) || 0, atual, comparativo };
+}
+
+/* ---------------- Estado, LocalStorage e APIs Ao Vivo ---------------- */
+
+let PARAMS = Object.assign({}, DEFAULT_PARAMS);
+let INDICADORES = Object.assign({}, DEFAULT_INDICADORES);
+let HISTORICO = [];
+let LAST_REL = null;
+let deferredInstallPrompt = null;
+
+function carregarLocal() {
+  try {
+    const s = JSON.parse(localStorage.getItem(STORAGE_PARAMS) || "null");
+    if (s && typeof s === "object") PARAMS = Object.assign({}, DEFAULT_PARAMS, s);
+  } catch (_) {}
+  try {
+    const h = JSON.parse(localStorage.getItem(STORAGE_HIST) || "[]");
+    if (Array.isArray(h)) HISTORICO = h;
+  } catch (_) {}
+  try {
+    const m = JSON.parse(localStorage.getItem(STORAGE_MKT) || "null");
+    if (m && typeof m === "object") INDICADORES = Object.assign({}, DEFAULT_INDICADORES, m);
+  } catch (_) {}
+}
+
+function salvarParamsLocal() {
+  try { localStorage.setItem(STORAGE_PARAMS, JSON.stringify(PARAMS)); } catch (_) {}
+}
+
+async function buscarIndicadoresOnline(forcar = false) {
+  if (!forcar && INDICADORES.ts && (Date.now() - INDICADORES.ts < CACHE_MS)) {
+    renderIndicadores();
+    return;
+  }
+  const novo = Object.assign({}, INDICADORES);
+  let okCount = 0;
+  await Promise.all([
+    fetch("https://economia.awesomeapi.com.br/json/last/USD-BRL")
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (d && d.USDBRL) {
+          novo.dolar_brl = parseFloat(d.USDBRL.bid);
+          novo.dolar_variacao_pct = parseFloat(d.USDBRL.pctChange || 0);
+          okCount++;
+        }
+      }).catch(() => {}),
+    fetch("https://brasilapi.com.br/api/taxas/v1")
+      .then(r => r.ok ? r.json() : null)
+      .then(arr => {
+        if (Array.isArray(arr)) {
+          arr.forEach(item => {
+            const n = String(item.nome || "").toLowerCase();
+            if (n === "ipca") novo.ipca_pct = Number(item.valor);
+            if (n === "selic") novo.selic_pct = Number(item.valor);
+            if (n === "cdi") novo.cdi_pct = Number(item.valor);
+          });
+          okCount++;
+        }
+      }).catch(() => {}),
+  ]);
+  if (okCount > 0) {
+    novo.ts = Date.now();
+    novo.atualizado_em = new Date().toLocaleString("pt-BR");
+    INDICADORES = novo;
+    try { localStorage.setItem(STORAGE_MKT, JSON.stringify(INDICADORES)); } catch (_) {}
+  }
+  renderIndicadores();
+}
+
+/* ---------------- Interface e Eventos ---------------- */
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+function abrirAba(tabId) {
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tabId));
+  document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === tabId));
+}
+document.querySelectorAll(".tab-btn").forEach(b => b.onclick = () => abrirAba(b.dataset.tab));
+document.getElementById("btnPillMercado").onclick = () => abrirAba("tabHistorico");
+
+function nomeCanal(id) {
+  return (PRESETS_MARKETPLACE[id] && PRESETS_MARKETPLACE[id].label) || id || "Personalizado";
+}
+function nomeImpressora() {
+  return (PRESETS_IMPRESSORA[PARAMS.impressora] && PRESETS_IMPRESSORA[PARAMS.impressora].nome) || "Outra";
+}
+
+function renderIndicadores() {
+  const band = BANDEIRAS_ANEEL[PARAMS.bandeira_id] || BANDEIRAS_ANEEL.verde;
+  document.getElementById("pillMercadoTexto").textContent = `Luz: Bandeira ${band.nome} • Dólar ${BRL(INDICADORES.dolar_brl)}`;
+  document.getElementById("bandeiraSelect").value = PARAMS.bandeira_id || "verde";
+  document.getElementById("indDolar").textContent = BRL(INDICADORES.dolar_brl);
+  const vd = INDICADORES.dolar_variacao_pct || 0;
+  document.getElementById("indDolarSub").textContent = `Variação no dia: ${vd >= 0 ? "+" : ""}${PCT(vd)}`;
+  document.getElementById("indIpca").textContent = PCT(INDICADORES.ipca_pct);
+  document.getElementById("indSelicSub").textContent = `Selic ${PCT(INDICADORES.selic_pct)} • CDI ${PCT(INDICADORES.cdi_pct)}`;
+  document.getElementById("mktStatus").textContent = `Atualizado em: ${INDICADORES.atualizado_em} (AwesomeAPI e BrasilAPI).`;
+}
+
+function renderCanais() {
+  const bar = document.getElementById("channelsBar");
+  bar.innerHTML = "";
+  Object.entries(PRESETS_MARKETPLACE).forEach(([id, p]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ch-btn" + (PARAMS.preset === id ? " active" : "");
+    btn.textContent = p.label;
+    btn.onclick = () => selecionarCanal(id);
+    bar.appendChild(btn);
+  });
+}
+
+function selecionarCanal(id, irParaPrincipal = false) {
+  const p = PRESETS_MARKETPLACE[id];
+  if (!p) return;
+  Object.assign(PARAMS, {
+    preset: id,
+    modo_shopee_auto: p.modo_shopee_auto,
+    shopee_cpf_alto_volume: p.shopee_cpf_alto_volume,
+    modo_tiktok_auto: p.modo_tiktok_auto,
+    tiktok_programa_frete: p.tiktok_programa_frete,
+    tiktok_afiliado_pct: p.tiktok_afiliado_pct,
+    comissao_pct: p.comissao_pct,
+    taxa_fixa: p.taxa_fixa,
+  });
+  document.getElementById("channelDesc").textContent = p.desc;
+  preencherCampos();
+  renderCanais();
+  if (irParaPrincipal) abrirAba("tabCalcular");
+  recalcular();
+}
+window.selecionarCanal = selecionarCanal;
+
+function renderImpressoras() {
+  const bar = document.getElementById("printersBar");
+  bar.innerHTML = "";
+  [
+    { id: "anycubic_kobra_x", label: "Anycubic Kobra X (110 W)" },
+    { id: "creality_ender_3", label: "Creality Ender 3 (125 W)" },
+    { id: "personalizada",    label: "Outra" },
+  ].forEach(item => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ch-btn" + (PARAMS.impressora === item.id ? " active" : "");
+    btn.textContent = item.label;
+    btn.onclick = () => {
+      PARAMS.impressora = item.id;
+      if (item.id !== "personalizada") {
+        PARAMS.potencia_watts = PRESETS_IMPRESSORA[item.id].potencia_watts;
+        PARAMS.energia_auto = true;
+        document.getElementById("potencia_watts").value = PARAMS.potencia_watts;
+        document.getElementById("energia_auto").checked = true;
+        atualizarVisibilidadeAvancada();
+      }
+      renderImpressoras();
+      recalcular();
+    };
+    bar.appendChild(btn);
+  });
+}
+
+const INPUT_IDS = [
+  "nome_peca", "gramas", "tempo_horas", "preco_kg", "margem_desejada_pct", "lucro_desejado_reais",
+  "quantidade", "embalagem", "imposto_pct", "depreciacao", "perdas", "outros",
+  "comissao_pct", "taxa_fixa", "tiktok_afiliado_pct",
+  "potencia_watts", "tarifa_base_kwh", "energia_manual"
+];
+
+function preencherCampos() {
+  INPUT_IDS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el && PARAMS[id] !== undefined) el.value = PARAMS[id];
+  });
+  document.getElementById("shopee_cpf_alto_volume").checked = !!PARAMS.shopee_cpf_alto_volume;
+  document.getElementById("tiktok_programa_frete").checked = PARAMS.tiktok_programa_frete !== false;
+  document.getElementById("energia_auto").checked = !!PARAMS.energia_auto;
+  atualizarModoMeta(PARAMS.modo_alvo_preco || "margem", false);
+  atualizarVisibilidadeAvancada();
+}
+
+function atualizarVisibilidadeAvancada() {
+  const isShopee = !!PARAMS.modo_shopee_auto;
+  const isTiktok = !!PARAMS.modo_tiktok_auto;
+  document.getElementById("boxOpcoesShopee").style.display = isShopee ? "block" : "none";
+  document.getElementById("boxOpcoesTiktok").style.display = isTiktok ? "block" : "none";
+  document.getElementById("boxTaxasManuais").style.display = (!isShopee && !isTiktok) ? "block" : "none";
+  const enAuto = document.getElementById("energia_auto").checked;
+  document.getElementById("boxEnergiaAuto").style.display = enAuto ? "grid" : "none";
+  document.getElementById("boxEnergiaManual").style.display = enAuto ? "none" : "block";
+}
+
+function atualizarModoMeta(modo, calc = true) {
+  PARAMS.modo_alvo_preco = modo;
+  const isM = modo === "margem";
+  document.getElementById("btnModoMargem").classList.toggle("active", isM);
+  document.getElementById("btnModoLucro").classList.toggle("active", !isM);
+  document.getElementById("wrapMetaMargem").style.display = isM ? "block" : "none";
+  document.getElementById("wrapMetaLucro").style.display = isM ? "none" : "block";
+  if (calc) recalcular();
+}
+
+function lerParams() {
+  const num = (id, def = 0) => {
+    const v = parseFloat(document.getElementById(id).value);
+    return isFinite(v) && v >= 0 ? v : def;
+  };
+  PARAMS.nome_peca = document.getElementById("nome_peca").value.trim() || "Peça 3D";
+  PARAMS.gramas = num("gramas");
+  PARAMS.tempo_horas = num("tempo_horas");
+  PARAMS.preco_kg = num("preco_kg");
+  PARAMS.margem_desejada_pct = num("margem_desejada_pct", 30);
+  PARAMS.lucro_desejado_reais = num("lucro_desejado_reais", 10);
+  PARAMS.quantidade = Math.max(0, Math.round(num("quantidade", 50)));
+  PARAMS.embalagem = num("embalagem");
+  PARAMS.imposto_pct = num("imposto_pct");
+  PARAMS.depreciacao = num("depreciacao");
+  PARAMS.perdas = num("perdas");
+  PARAMS.outros = num("outros");
+  PARAMS.comissao_pct = num("comissao_pct");
+  PARAMS.taxa_fixa = num("taxa_fixa");
+  PARAMS.tiktok_afiliado_pct = num("tiktok_afiliado_pct");
+  PARAMS.potencia_watts = num("potencia_watts", 110);
+  PARAMS.tarifa_base_kwh = num("tarifa_base_kwh", 0.95);
+  PARAMS.energia_manual = num("energia_manual");
+  PARAMS.shopee_cpf_alto_volume = document.getElementById("shopee_cpf_alto_volume").checked;
+  PARAMS.tiktok_programa_frete = document.getElementById("tiktok_programa_frete").checked;
+  PARAMS.energia_auto = document.getElementById("energia_auto").checked;
+  PARAMS.bandeira_id = document.getElementById("bandeiraSelect").value || "verde";
+  salvarParamsLocal();
+}
+
+function renderTabelaImpressoras(tarifaEfetiva) {
+  const band = BANDEIRAS_ANEEL[PARAMS.bandeira_id] || BANDEIRAS_ANEEL.verde;
+  document.getElementById("impCompResumo").textContent =
+    `Tarifa efetiva: R$ ${tarifaEfetiva.toFixed(3).replace(".", ",")}/kWh (Bandeira ANEEL: ${band.nome}).`;
+  document.getElementById("impCompBody").innerHTML = ["anycubic_kobra_x", "creality_ender_3"].map(id => {
+    const imp = PRESETS_IMPRESSORA[id];
+    const kwhH = imp.potencia_watts / 1000.0;
+    const c1 = kwhH * tarifaEfetiva;
+    const sel = PARAMS.impressora === id ? ' class="highlight"' : "";
+    return `
+      <tr${sel}>
+        <td><strong>${imp.nome}</strong></td>
+        <td>${imp.potencia_watts} W <span style="color:var(--muted); font-size:0.82rem;">(${kwhH.toFixed(3).replace(".", ",")} kWh/h)</span></td>
+        <td>${imp.pico_watts} W</td>
+        <td style="font-weight:700;">${BRL(c1)}</td>
+        <td style="font-weight:700; color:var(--accent);">${BRL(c1 * 10)}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function recalcular() {
+  lerParams();
+  const rel = calcularPrecoPorPeso(PARAMS);
+  LAST_REL = rel;
+  const hero = document.getElementById("priceHero");
+  if (!rel.atual.viavel) {
+    hero.classList.add("error");
+    document.getElementById("heroLabel").textContent = "Atenção";
+    document.getElementById("heroPreco").textContent = "Meta inviável";
+    document.getElementById("heroSub").textContent = rel.atual.motivo;
+    return;
+  }
+
+  hero.classList.remove("error");
+  const at = rel.atual;
+  const m = at.metricas_comercial || at.metricas;
+  PARAMS.preco = at.preco_comercial;
+
+  const simInput = document.getElementById("precoSimular");
+  if (!simInput.dataset.touched) simInput.value = at.preco_comercial.toFixed(2);
+
+  document.getElementById("heroLabel").textContent = `Preço sugerido para anunciar (${nomeCanal(PARAMS.preset)})`;
+  document.getElementById("heroPreco").textContent = BRL(at.preco_comercial);
+  document.getElementById("heroSub").textContent =
+    `Mínimo exato para bater sua meta: ${BRL(at.preco_sugerido)}` +
+    (m.faixa_marketplace_desc ? ` • ${m.faixa_marketplace_desc}` : "");
+
+  document.getElementById("resLucro").textContent = `${BRL(m.lucro_unitario)} (${PCT(m.margem_pct)})`;
+  document.getElementById("resCusto").textContent = BRL(m.custos);
+  document.getElementById("resLucroMes").textContent = BRL(m.lucro_mensal);
+
+  document.getElementById("detGramas").textContent = rel.gramas;
+  document.getElementById("detFilamento").textContent = BRL(m.custo_filamento);
+  document.getElementById("detLuzInfo").textContent = PARAMS.energia_auto
+    ? `${nomeImpressora()} • ${PARAMS.potencia_watts}W • ${PARAMS.tempo_horas}h`
+    : "valor fixo";
+  document.getElementById("detEnergia").textContent = BRL(m.energia);
+  document.getElementById("detTaxaFixa").textContent = BRL(m.taxa_fixa);
+  document.getElementById("detComPct").textContent = PCT(m.comissao_pct);
+  document.getElementById("detComissao").textContent = BRL(m.valor_comissao);
+
+  const showFrete = m.modo_tiktok_auto && m.valor_frete_tiktok > 0;
+  document.getElementById("detRowFrete").style.display = showFrete ? "table-row" : "none";
+  document.getElementById("detFrete").textContent = BRL(m.valor_frete_tiktok);
+
+  const showAfil = m.modo_tiktok_auto && m.valor_afiliado > 0;
+  document.getElementById("detRowAfiliado").style.display = showAfil ? "table-row" : "none";
+  document.getElementById("detAfilPct").textContent = PCT(m.tiktok_afiliado_pct);
+  document.getElementById("detAfiliado").textContent = BRL(m.valor_afiliado);
+
+  document.getElementById("detImpPct").textContent = PCT(m.imposto_pct);
+  document.getElementById("detImposto").textContent = BRL(m.valor_imposto);
+  document.getElementById("detOutros").textContent = BRL(m.embalagem_e_demais - m.energia);
+  document.getElementById("detEmpate").textContent = m.preco_equilibrio != null ? BRL(m.preco_equilibrio) : "—";
+
+  const custoHora = (PARAMS.potencia_watts / 1000.0) * m.tarifa_efetiva_kwh;
+  const impInfo = PRESETS_IMPRESSORA[PARAMS.impressora];
+  const picoTxt = impInfo && PARAMS.impressora !== "personalizada" ? ` • pico ${impInfo.pico_watts} W` : "";
+  document.getElementById("printerDesc").textContent = PARAMS.energia_auto
+    ? `${nomeImpressora()}: média ${PARAMS.potencia_watts} W (${BRL(custoHora)}/hora${picoTxt}) → nesta peça (${PARAMS.tempo_horas}h): ${BRL(m.energia)}`
+    : `Energia configurada em valor manual: ${BRL(m.energia)} por peça.`;
+  renderTabelaImpressoras(m.tarifa_efetiva_kwh);
+
+  const metaTxt = PARAMS.modo_alvo_preco === "margem"
+    ? `margem de ${PCT(PARAMS.margem_desejada_pct)}`
+    : `lucro de ${BRL(PARAMS.lucro_desejado_reais)} por peça`;
+  document.getElementById("compResumo").textContent = `Para uma peça de ${rel.gramas} g buscando ${metaTxt}:`;
+
+  document.getElementById("compBody").innerHTML = rel.comparativo.map(c => {
+    const sel = c.preset_id === PARAMS.preset ? ' class="highlight"' : "";
+    if (!c.viavel) {
+      return `<tr${sel}><td><strong>${nomeCanal(c.preset_id)}</strong></td><td colspan="4" style="color:var(--red);">Inviável com a meta atual</td></tr>`;
+    }
+    return `
+      <tr${sel}>
+        <td><strong>${nomeCanal(c.preset_id)}</strong></td>
+        <td style="color:var(--green); font-weight:800; font-size:1rem;">${BRL(c.preco_comercial)}</td>
+        <td style="color:var(--muted);">${BRL(c.preco_sugerido)}</td>
+        <td><strong>${BRL(c.lucro_unitario)}</strong> <span style="color:var(--muted); font-size:0.82rem;">(${PCT(c.margem_pct)})</span></td>
+        <td><button type="button" class="btn-soft" onclick="selecionarCanal('${c.preset_id}', true)">Usar este site</button></td>
+      </tr>
+    `;
+  }).join("");
+
+  simularPrecoManual();
+}
+
+function simularPrecoManual() {
+  const v = parseFloat(document.getElementById("precoSimular").value);
+  const box = document.getElementById("simResultado");
+  if (!isFinite(v) || v <= 0) {
+    box.className = "sim-answer";
+    box.textContent = "Digite um preço acima de R$ 0 para testar.";
+    return;
+  }
+  const r = calcularMetricas(Object.assign({}, PARAMS, { preco: v }));
+  const site = nomeCanal(PARAMS.preset);
+  if (r.lucro_unitario >= 0) {
+    box.className = "sim-answer ok";
+    box.textContent = `Na ${site} por ${BRL(v)}: dá lucro de ${BRL(r.lucro_unitario)} por peça (${PCT(r.margem_pct)}).`;
+  } else {
+    box.className = "sim-answer loss";
+    const minTxt = r.preco_equilibrio != null ? ` Para não perder dinheiro, cobre pelo menos ${BRL(r.preco_equilibrio)}.` : "";
+    box.textContent = `Na ${site} por ${BRL(v)}: dá prejuízo de ${BRL(Math.abs(r.lucro_unitario))} por peça!${minTxt}`;
+  }
+}
+
+function renderHistorico() {
+  const body = document.getElementById("histBody");
+  if (!HISTORICO.length) {
+    body.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">Nenhum cálculo salvo ainda. Use o botão "Salvar cálculo" na primeira aba.</td></tr>';
+    return;
+  }
+  body.innerHTML = HISTORICO.map(r => `
+    <tr>
+      <td>${r.data_hora}</td>
+      <td><strong>${r.nome_peca}</strong></td>
+      <td>${nomeCanal(r.preset)}</td>
+      <td>${BRL(r.preco)}</td>
+      <td style="color:${r.lucro_unitario >= 0 ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${BRL(r.lucro_unitario)}</td>
+      <td>${BRL(r.lucro_mensal)}</td>
+    </tr>
+  `).join("");
+}
+
+document.getElementById("btnModoMargem").onclick = () => atualizarModoMeta("margem", true);
+document.getElementById("btnModoLucro").onclick = () => atualizarModoMeta("lucro_reais", true);
+document.querySelectorAll("[data-margem]").forEach(btn => {
+  btn.onclick = () => { document.getElementById("margem_desejada_pct").value = btn.dataset.margem; atualizarModoMeta("margem", true); };
+});
+document.querySelectorAll("[data-lucro]").forEach(btn => {
+  btn.onclick = () => { document.getElementById("lucro_desejado_reais").value = btn.dataset.lucro; atualizarModoMeta("lucro_reais", true); };
+});
+document.getElementById("precoSimular").addEventListener("input", () => {
+  document.getElementById("precoSimular").dataset.touched = "1";
+  simularPrecoManual();
+});
+document.getElementById("bandeiraSelect").addEventListener("change", () => {
+  PARAMS.bandeira_id = document.getElementById("bandeiraSelect").value;
+  renderIndicadores();
+  recalcular();
+});
+document.querySelectorAll("#tabCalcular input").forEach(el => {
+  if (el.id === "nome_peca") return;
+  const onEdit = () => {
+    if (el.id === "potencia_watts") { PARAMS.impressora = "personalizada"; renderImpressoras(); }
+    atualizarVisibilidadeAvancada();
+    recalcular();
+  };
+  el.addEventListener("input", onEdit);
+  el.addEventListener("change", onEdit);
+});
+
+document.getElementById("btnAtualizar").onclick = async () => {
+  const b = document.getElementById("btnAtualizar");
+  b.disabled = true; b.textContent = "Atualizando...";
+  try {
+    await buscarIndicadoresOnline(true);
+    showToast("Valores do mercado atualizados!");
+  } finally {
+    b.disabled = false; b.textContent = "Atualizar valores de hoje";
+  }
+};
+
+document.getElementById("btnSalvar").onclick = () => {
+  if (!LAST_REL || !LAST_REL.atual.viavel) return;
+  lerParams();
+  const m = LAST_REL.atual.metricas_comercial || LAST_REL.atual.metricas;
+  HISTORICO.unshift({
+    data_hora: new Date().toLocaleString("pt-BR").slice(0, 16),
+    nome_peca: PARAMS.nome_peca,
+    preset: PARAMS.preset,
+    impressora: nomeImpressora(),
+    gramas: PARAMS.gramas,
+    preco: LAST_REL.atual.preco_comercial,
+    lucro_unitario: m.lucro_unitario,
+    lucro_mensal: m.lucro_mensal,
+  });
+  HISTORICO = HISTORICO.slice(0, 50);
+  try { localStorage.setItem(STORAGE_HIST, JSON.stringify(HISTORICO)); } catch (_) {}
+  renderHistorico();
+  showToast("Cálculo salvo no histórico deste aparelho!");
+};
+
+document.getElementById("btnLimparHist").onclick = () => {
+  HISTORICO = [];
+  try { localStorage.removeItem(STORAGE_HIST); } catch (_) {}
+  renderHistorico();
+  showToast("Histórico limpo.");
+};
+
+document.getElementById("btnExportarCsv").onclick = () => {
+  if (!HISTORICO.length) { showToast("Nenhum cálculo salvo para exportar."); return; }
+  const cab = "Data;Peca;Site;Impressora;Gramas;Preco;Lucro_Peca;Lucro_Mes\n";
+  const linhas = HISTORICO.map(r =>
+    `${r.data_hora};${r.nome_peca};${nomeCanal(r.preset)};${r.impressora || ""};${r.gramas || ""};${r.preco.toFixed(2)};${r.lucro_unitario.toFixed(2)};${r.lucro_mensal.toFixed(2)}`
+  ).join("\n");
+  const blob = new Blob(["\uFEFF" + cab + linhas], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "historico_calculadora_3d.csv";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+// PWA Service Worker + botão de instalação (apenas em http/https)
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  const btn = document.getElementById("btnInstalar");
+  btn.style.display = "inline-block";
+  btn.onclick = async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    btn.style.display = "none";
+  };
+});
+
+carregarLocal();
+renderIndicadores();
+renderCanais();
+renderImpressoras();
+preencherCampos();
+renderHistorico();
+document.getElementById("channelDesc").textContent = (PRESETS_MARKETPLACE[PARAMS.preset] || PRESETS_MARKETPLACE.shopee_2026).desc;
+recalcular();
+buscarIndicadoresOnline(false);
+</script>
+</body>
+</html>

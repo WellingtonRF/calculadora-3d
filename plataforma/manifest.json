@@ -1,0 +1,10 @@
+{
+  "name": "Plataforma 3D Inteligente",
+  "short_name": "Plataforma 3D",
+  "description": "Gestão 3D, IA Local Ollama, Pesquisa Multi-IA e Cache Offline com Sincronização Automática.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "lang": "pt-BR"
+}

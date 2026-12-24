@@ -95,14 +95,54 @@ def criar_handler(ctx: PlataformaContext):
         def _client_ip(self) -> str:
             return str(self.client_address[0]) if self.client_address else "unknown"
 
+        def _cors_origin(self) -> str:
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if not origin:
+                return ""
+            permitidas = {
+                "https://wellingtonrf.github.io",
+                "http://127.0.0.1:8080",
+                "http://localhost:8080",
+            }
+            extras = os.environ.get("P3D_CORS_ORIGINS", "")
+            for e in extras.split(","):
+                if e.strip():
+                    permitidas.add(e.strip().rstrip("/"))
+            if (
+                origin in permitidas
+                or origin.startswith("http://127.0.0.1:")
+                or origin.startswith("http://localhost:")
+                or origin.startswith("http://192.168.")
+                or origin.endswith(".trycloudflare.com")
+                or origin.endswith(".github.io")
+            ):
+                return origin
+            return ""
+
+        def _add_cors_headers(self) -> None:
+            origin = self._cors_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Session-Token, Authorization")
+
         def _add_security_headers(self) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "same-origin")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+                "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: http:",
             )
+            self._add_cors_headers()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._add_security_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _send_json(self, payload: dict, status: int = 200, extra_headers: list[tuple[str, str]] | None = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -146,6 +186,12 @@ def criar_handler(ctx: PlataformaContext):
             return data
 
         def _get_cookie_token(self) -> str:
+            hdr_tok = (self.headers.get("X-Session-Token") or "").strip()
+            if hdr_tok:
+                return hdr_tok
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                return auth_hdr[7:].strip()
             raw = self.headers.get("Cookie", "")
             if not raw:
                 return ""
@@ -196,6 +242,14 @@ def criar_handler(ctx: PlataformaContext):
                 return
 
             try:
+                if path == "/api/sync/ping":
+                    self._send_json({
+                        "online": True,
+                        "versao": __version__,
+                        "servidor_hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+                    return
+
                 if path == "/api/auth/setup-status":
                     self._send_json({
                         "precisa_setup": ctx.db.contar_usuarios() == 0,
@@ -522,7 +576,7 @@ def criar_handler(ctx: PlataformaContext):
                     ctx.db.registrar_auditoria(user["id"], user["username"], "setup_admin", "usuarios", ip, "Primeiro administrador criado")
                     auth = ctx.db.autenticar(user["username"], body.get("senha", ""), ip=ip, user_agent=self.headers.get("User-Agent", ""))
                     self._send_json(
-                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"]},
+                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"], "session_token": auth["token"]},
                         extra_headers=self._cookie_header(auth["token"]),
                     )
                     return
@@ -539,9 +593,105 @@ def criar_handler(ctx: PlataformaContext):
                         user_agent=self.headers.get("User-Agent", ""),
                     )
                     self._send_json(
-                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"]},
+                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"], "session_token": auth["token"]},
                         extra_headers=self._cookie_header(auth["token"]),
                     )
+                    return
+
+                # ---- Sincronização em Lote do Cache Offline (Idempotente) ----
+                if path == "/api/sync/lote" and method == "POST":
+                    sess = self._exigir_auth(verificar_csrf=True)
+                    if not sess:
+                        return
+                    ops = body.get("operacoes") or []
+                    if not isinstance(ops, list) or len(ops) > 200:
+                        raise ValueError("Envie uma lista válida de até 200 operações para sincronizar.")
+                    u = sess["usuario"]
+                    papel = u["papel"]
+                    perfil_ia = obter_perfil_ia(papel)
+                    resultados: list[dict] = []
+                    qtd_ok = 0
+                    qtd_dup = 0
+                    qtd_err = 0
+
+                    for op in ops:
+                        tx_id = str(op.get("client_tx_id") or "").strip()
+                        tipo = str(op.get("tipo") or "").strip()
+                        payload_op = op.get("payload") or {}
+                        criado_cli = str(op.get("criado_em") or "")
+                        if not tx_id or not tipo:
+                            qtd_err += 1
+                            resultados.append({"client_tx_id": tx_id, "status": "erro", "erro": "Operação sem client_tx_id ou tipo."})
+                            continue
+
+                        prev = ctx.db.sync_ja_processada(tx_id)
+                        if prev:
+                            qtd_dup += 1
+                            resultados.append({"client_tx_id": tx_id, "status": "ja_sincronizado", "recurso_id": prev.get("recurso_id")})
+                            continue
+
+                        try:
+                            recurso_id = None
+                            if tipo == "criar_produto":
+                                if not tem_permissao(papel, "produtos.editar"):
+                                    raise PermissionError("Sem permissão para cadastrar produtos.")
+                                prod = ctx.db.salvar_produto(payload_op, usuario_id=u["id"])
+                                recurso_id = prod["id"]
+                            elif tipo == "registrar_venda":
+                                if not tem_permissao(papel, "vendas.registrar"):
+                                    raise PermissionError("Sem permissão para registrar vendas.")
+                                venda = ctx.db.registrar_venda(payload_op, usuario_id=u["id"])
+                                recurso_id = venda["id"]
+                            elif tipo == "ensinar_ia":
+                                if not tem_permissao(papel, "agente.chat"):
+                                    raise PermissionError("Sem permissão para ensinar a IA.")
+                                is_adm = perfil_ia["is_admin"]
+                                esc_req = str(payload_op.get("escopo", "COMPARTILHADO")).upper()
+                                esc = "ADMIN_ONLY" if (is_adm and esc_req == "ADMIN_ONLY") else "COMPARTILHADO"
+                                mem = ctx.db.salvar_memoria_ia(
+                                    categoria=str(payload_op.get("categoria", "regra_negocio")),
+                                    chave=str(payload_op.get("chave") or f"sync_{tx_id[:16]}"),
+                                    conteudo=str(payload_op.get("conteudo", "")),
+                                    fonte="sync_offline",
+                                    escopo=esc,
+                                    status="ativo" if is_adm else "pendente_aprovacao",
+                                    confianca=0.95 if is_adm else 0.78,
+                                    criado_por=u["username"],
+                                )
+                                recurso_id = mem["id"]
+                            elif tipo == "marcar_notif_lida":
+                                if not tem_permissao(papel, "notificacoes.ver"):
+                                    raise PermissionError("Sem permissão para notificações.")
+                                nid = payload_op.get("id")
+                                ctx.db.marcar_notificacao_lida(int(nid) if nid is not None else None, u["id"])
+                            else:
+                                raise ValueError(f"Tipo de operação offline não suportado: {tipo}")
+
+                            ctx.db.registrar_sync_transacao(tx_id, u["id"], tipo, recurso_id, criado_cli)
+                            qtd_ok += 1
+                            resultados.append({"client_tx_id": tx_id, "status": "sincronizado", "recurso_id": recurso_id})
+                        except Exception as exc_op:
+                            qtd_err += 1
+                            resultados.append({"client_tx_id": tx_id, "status": "erro", "erro": str(exc_op)})
+
+                    if qtd_ok > 0:
+                        ctx.db.registrar_auditoria(
+                            u["id"], u["username"], "sync_offline_lote", "sistema", ip,
+                            f"{qtd_ok} sincronizado(s), {qtd_dup} duplicado(s), {qtd_err} erro(s)",
+                        )
+                        ctx.db.criar_notificacao(
+                            "sistema", "media",
+                            f"Cache offline transferido ({qtd_ok} registro(s))",
+                            f"Dados salvos offline por {u['username']} foram transferidos com segurança para o banco local.",
+                            "#dashboard",
+                        )
+                    self._send_json({
+                        "ok": True,
+                        "sincronizados": qtd_ok,
+                        "duplicados": qtd_dup,
+                        "erros": qtd_err,
+                        "resultados": resultados,
+                    })
                     return
 
                 # ---- Logout ----

@@ -436,6 +436,15 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_ia_pesq_data ON ia_pesquisas_profundas(criado_em DESC);
 
+                CREATE TABLE IF NOT EXISTS sync_transacoes (
+                    client_tx_id TEXT PRIMARY KEY,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+                    tipo TEXT NOT NULL,
+                    recurso_id INTEGER,
+                    criado_em_cliente TEXT DEFAULT '',
+                    recebido_em TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS configuracoes (
                     chave TEXT PRIMARY KEY,
                     valor_json TEXT NOT NULL,
@@ -1719,6 +1728,38 @@ class Database:
                     (limite,),
                 ).fetchall()
         return [self._deserializar_pesquisa_profunda(dict(r)) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Sincronização Offline -> Servidor (Idempotente por client_tx_id)
+    # ------------------------------------------------------------------
+    def sync_ja_processada(self, client_tx_id: str) -> dict | None:
+        tx = sanitizar_texto(client_tx_id, 120)
+        if not tx:
+            return None
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM sync_transacoes WHERE client_tx_id = ?", (tx,)).fetchone()
+        return dict(row) if row else None
+
+    def registrar_sync_transacao(
+        self,
+        client_tx_id: str,
+        usuario_id: int | None,
+        tipo: str,
+        recurso_id: int | None = None,
+        criado_em_cliente: str = "",
+    ) -> None:
+        tx = sanitizar_texto(client_tx_id, 120)
+        if not tx:
+            return
+        with self._write_lock, self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sync_transacoes (
+                    client_tx_id, usuario_id, tipo, recurso_id, criado_em_cliente, recebido_em
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (tx, usuario_id, sanitizar_texto(tipo, 60), recurso_id, sanitizar_texto(criado_em_cliente, 40), self._now()),
+            )
 
     def salvar_relatorio(self, tipo: str, titulo: str, resumo: str, conteudo_md: str, gerado_por: str, modelo_ia: str = "") -> dict:
         with self._write_lock, self.connect() as conn:

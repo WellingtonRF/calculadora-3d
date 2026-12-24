@@ -49,24 +49,148 @@ function toast(msg) {
   setTimeout(() => t.classList.remove("show"), 3000);
 }
 
-async function api(url, opts = {}) {
-  const headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
-  if (opts.body && typeof opts.body === "object") {
-    headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(opts.body);
+async function mesclarPendenciasOffline(url, data) {
+  if (!window.P3D_SYNC || !data) return data;
+  const fila = await P3D_SYNC.listOutbox();
+  if (!fila.length) return data;
+  if (url.startsWith("/api/produtos") && Array.isArray(data.produtos)) {
+    const extras = fila.filter(x => x.tipo === "criar_produto").map((x, idx) => Object.assign({
+      id: -(idx + 1),
+      nome: `[⏳ Cache] ${x.payload.nome || "Produto"}`,
+      categoria: x.payload.categoria || "Geral",
+      impressora: x.payload.impressora || "anycubic_kobra_x",
+      canal: x.payload.canal || "shopee_2026",
+      peso_g: Number(x.payload.peso_g || 0),
+      custo_total: Number(x.payload.custo_total || 0),
+      preco_venda: Number(x.payload.preco_venda || 0),
+      lucro_liquido: Number(x.payload.lucro_liquido || 0),
+      margem_pct: Number(x.payload.margem_pct || 0),
+    }, x.payload, { nome: `[⏳ Cache] ${x.payload.nome || "Produto"}` }));
+    return Object.assign({}, data, { produtos: extras.concat(data.produtos) });
   }
-  if (opts.method && opts.method !== "GET" && APP.csrf) {
-    headers["X-CSRF-Token"] = APP.csrf;
-  }
-  const resp = await fetch(url, Object.assign({ credentials: "same-origin" }, opts, { headers }));
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    if (resp.status === 401 && APP.user) {
-      mostrarTelaAuth(false);
-    }
-    throw new Error(data.erro || `Erro HTTP ${resp.status}`);
+  if (url.startsWith("/api/vendas") && Array.isArray(data.vendas)) {
+    const extras = fila.filter(x => x.tipo === "registrar_venda").map((x, idx) => {
+      const q = Number(x.payload.quantidade || 1);
+      const pr = Number(x.payload.preco_unitario || 0);
+      const cu = Number(x.payload.custo_unitario || 0);
+      const rec = pr * q;
+      const luc = (pr - cu) * q;
+      return {
+        id: -(idx + 1),
+        data_venda: (x.criado_em || "").slice(0, 16).replace("T", " "),
+        produto_nome: `[⏳ Cache] ${x.payload.produto_nome || "Venda"}`,
+        canal: x.payload.canal || "shopee_2026",
+        quantidade: q,
+        receita_total: rec,
+        lucro_total: luc,
+        margem_pct: rec > 0 ? (luc / rec) * 100 : 0,
+      };
+    });
+    return Object.assign({}, data, { vendas: extras.concat(data.vendas) });
   }
   return data;
+}
+
+async function api(url, opts = {}) {
+  const method = (opts.method || "GET").toUpperCase();
+  const rawBodyObj = (opts.body && typeof opts.body === "object") ? opts.body : null;
+  const headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
+  let bodyStr = opts.body;
+  if (rawBodyObj) {
+    headers["Content-Type"] = "application/json";
+    bodyStr = JSON.stringify(rawBodyObj);
+  }
+  if (method !== "GET" && APP.csrf) {
+    headers["X-CSRF-Token"] = APP.csrf;
+  }
+  const sync = window.P3D_SYNC;
+  const sessTok = sync ? sync.getSessionToken() : "";
+  if (sessTok) {
+    headers["X-Session-Token"] = sessTok;
+  }
+  const reqUrl = sync ? sync.fullUrl(url) : url;
+  const creds = (sync && sync.isGitHubPages()) ? "omit" : "same-origin";
+
+  try {
+    const resp = await fetch(reqUrl, Object.assign({ credentials: creds }, opts, { method, body: bodyStr, headers }));
+    const data = await resp.json().catch(() => ({}));
+    if (sync) sync.setOnlineFlag(true);
+    if (!resp.ok) {
+      if (resp.status === 401 && APP.user) {
+        if (sync) sync.clearSessionAuth();
+        mostrarTelaAuth(false);
+      }
+      throw new Error(data.erro || `Erro HTTP ${resp.status}`);
+    }
+    if (method === "GET" && sync && url.startsWith("/api/")) {
+      sync.saveSnapshot(url, data);
+      return await mesclarPendenciasOffline(url, data);
+    }
+    return data;
+  } catch (err) {
+    // Se for erro HTTP real do servidor (ex.: validação 400/403), propaga normalmente
+    const ehErroRede = err instanceof TypeError || /Failed to fetch|NetworkError|Load failed|AbortError/i.test(String(err.message || err));
+    if (!ehErroRede || !sync) throw err;
+
+    sync.setOnlineFlag(false);
+
+    // 1. GET offline -> devolve snapshot real em cache (IndexedDB) + pendências locais
+    if (method === "GET") {
+      const cached = await sync.loadSnapshot(url);
+      if (cached) {
+        return await mesclarPendenciasOffline(url, cached);
+      }
+      if (url === "/api/calc/meta") {
+        return {
+          presets: {
+            shopee_2026: { nome: "Shopee 2026" },
+            tiktok_shop_2026: { nome: "TikTok Shop 2026" },
+            ml_classico_2026: { nome: "Mercado Livre Clássico" },
+            ml_premium_2026: { nome: "ML Sem Juros" },
+            venda_direta: { nome: "Venda Direta (Pix)" },
+          },
+          impressoras: {
+            anycubic_kobra_x: { nome: "Anycubic Kobra X", potencia_watts: 110 },
+            creality_ender_3: { nome: "Creality Ender 3", potencia_watts: 125 },
+          },
+          indicadores: { bandeira_nome: "Cache local", dolar_brl: 5.5 },
+          configs: { preco_ref_pla_kg: 95, tarifa_base_kwh: 0.95 },
+        };
+      }
+      throw new Error("PC servidor offline e ainda não há cache local desta tela neste dispositivo.");
+    }
+
+    // 2. Calculadora offline -> calcula localmente com regras 2026
+    if (url === "/api/calc/calcular" || url === "/api/calc/precificar") {
+      const localCalc = sync.calcularOfflineLocal(rawBodyObj || {});
+      return url === "/api/calc/calcular"
+        ? { resultado: localCalc.resultado, offline: true }
+        : { precificacao: localCalc.precificacao, offline: true };
+    }
+
+    // 3. Operações de escrita offline -> salva na fila persistente IndexedDB para transferir quando PC religar!
+    const mapaFila = {
+      "/api/produtos": { tipo: "criar_produto", label: `Produto: ${(rawBodyObj && rawBodyObj.nome) || "Novo"}` },
+      "/api/vendas": { tipo: "registrar_venda", label: `Venda: ${(rawBodyObj && rawBodyObj.produto_nome) || "Nova"}` },
+      "/api/agente/memoria": { tipo: "ensinar_ia", label: `Aprendizado IA: ${((rawBodyObj && rawBodyObj.conteudo) || "").slice(0, 40)}` },
+      "/api/notificacoes/ler": { tipo: "marcar_notif_lida", label: "Notificação lida" },
+    };
+    if (method === "POST" && mapaFila[url]) {
+      const m = mapaFila[url];
+      const item = await sync.enqueueOp(m.tipo, rawBodyObj || {}, m.label);
+      toast(`⚡ PC servidor offline — salvo no cache deste dispositivo! Será transferido quando religar.`);
+      return {
+        ok: true,
+        offline_queued: true,
+        client_tx_id: item.client_tx_id,
+        produto: rawBodyObj || {},
+        venda: rawBodyObj || {},
+        memoria: Object.assign({ status: "pendente_sync" }, rawBodyObj || {}),
+      };
+    }
+
+    throw new Error("PC servidor está desligado/inacessível no momento. Operações de cadastro (produtos, vendas e aprendizados) funcionam no cache offline.");
+  }
 }
 
 /* ==================== AUTENTICAÇÃO E RBAC ==================== */
@@ -93,9 +217,12 @@ function aplicarPermissoesUI() {
 
 async function iniciarSessaoUI(meData) {
   APP.user = meData.usuario;
-  APP.csrf = meData.csrf_token;
+  APP.csrf = meData.csrf_token || (window.P3D_SYNC ? P3D_SYNC.getSavedCsrf() : "");
   APP.perms = new Set(meData.permissoes || []);
   APP.perfilIa = meData.perfil_ia || null;
+  if (window.P3D_SYNC) {
+    P3D_SYNC.setSessionAuth(null, APP.csrf, meData);
+  }
   document.getElementById("authScreen").classList.add("hidden");
   document.getElementById("appShell").classList.remove("hidden");
   document.getElementById("chatFab").classList.toggle("hidden", !hasPerm("agente.chat"));
@@ -103,9 +230,78 @@ async function iniciarSessaoUI(meData) {
   document.getElementById("topUserPill").textContent = `${APP.user.nome_completo} (${APP.user.papel}${pct ? " • " + pct : ""})`;
   aplicarPermissoesUI();
   await carregarView("dashboard");
+  if (window.P3D_SYNC) {
+    P3D_SYNC.emitStatus();
+    tentarSincronizacaoAutomatica(false);
+  }
+}
+
+function atualizarBarraSyncUI(st) {
+  const pill = document.getElementById("topSyncPill");
+  const banner = document.getElementById("offlineBanner");
+  const bTxt = document.getElementById("offlineBannerTxt");
+  if (!pill) return;
+
+  if (st.syncing) {
+    pill.className = "pill blue";
+    pill.textContent = `🔄 Sincronizando (${st.pendentes})...`;
+  } else if (!st.online) {
+    pill.className = "pill warn";
+    pill.textContent = st.pendentes > 0 ? `⚡ Cache Offline (${st.pendentes})` : "⚡ Modo Cache Offline";
+  } else if (st.pendentes > 0) {
+    pill.className = "pill warn";
+    pill.textContent = `⏳ ${st.pendentes} para enviar`;
+  } else {
+    pill.className = "pill ok";
+    pill.textContent = st.serverUrl ? "🟢 Conectado ao PC" : "🟢 Sincronizado";
+  }
+
+  if (banner) {
+    const mostrarBanner = (!st.online || st.pendentes > 0) && APP.user;
+    banner.classList.toggle("hidden", !mostrarBanner);
+    if (bTxt) {
+      if (!st.online) {
+        bTxt.textContent = `⚡ PC servidor desligado ou sem conexão — seus dados ficam salvos no cache deste dispositivo (${st.pendentes} pendente(s)) e serão transferidos automaticamente quando o PC religar.`;
+      } else if (st.pendentes > 0) {
+        bTxt.textContent = `🔄 PC servidor voltou! Há ${st.pendentes} registro(s) no cache prontos para transferir.`;
+      }
+    }
+  }
+}
+
+async function tentarSincronizacaoAutomatica(mostrarAvisoSemPendencia = false) {
+  if (!window.P3D_SYNC || !APP.user) return;
+  const res = await P3D_SYNC.syncNow(APP.csrf);
+  if (res.ok && (res.sincronizados > 0 || res.duplicados > 0)) {
+    toast(`✅ PC servidor reconectado! ${res.sincronizados} registro(s) transferidos do cache para o banco SQLite!`);
+    const activeView = document.querySelector(".nav-item.active");
+    if (activeView && activeView.dataset.view) {
+      carregarView(activeView.dataset.view).catch(() => {});
+    }
+  } else if (res.precisa_login && res.pendentes > 0) {
+    toast(`🔑 PC servidor voltou! Faça login novamente para transferir os ${res.pendentes} registro(s) do cache.`);
+  } else if (mostrarAvisoSemPendencia) {
+    if (res.offline) toast("⚡ PC servidor ainda está offline. Seus dados continuam protegidos no cache local.");
+    else toast("🟢 Tudo sincronizado com o PC servidor!");
+  }
 }
 
 async function verificarAuthInicial() {
+  const sync = window.P3D_SYNC;
+  const srvInput = document.getElementById("authServerUrl");
+  const srvBox = document.getElementById("serverUrlBox");
+  const srvStatus = document.getElementById("authServerStatus");
+  const btnOff = document.getElementById("btnEntrarOffline");
+
+  if (sync) {
+    sync.onStatusChange(atualizarBarraSyncUI);
+    if (srvInput) srvInput.value = sync.getServerUrl();
+    if (srvBox && !sync.isGitHubPages() && !sync.getServerUrl()) {
+      // No acesso local direto ao servidor, mantém discreto (só mostra se offline)
+      srvBox.classList.add("hidden");
+    }
+  }
+
   try {
     const me = await api("/api/auth/me");
     if (me.autenticado) {
@@ -114,18 +310,63 @@ async function verificarAuthInicial() {
     }
     const st = await api("/api/auth/setup-status");
     document.getElementById("hashAlgoTxt").textContent = st.hash_algoritmo || "Argon2id";
+    if (srvStatus) srvStatus.textContent = `🟢 PC servidor online (v${st.versao})`;
     mostrarTelaAuth(!!st.precisa_setup);
   } catch (e) {
+    if (srvBox) srvBox.classList.remove("hidden");
+    const cachedMe = sync ? sync.getCachedMe() : null;
+    if (srvStatus) {
+      srvStatus.textContent = sync && sync.isGitHubPages() && !sync.getServerUrl()
+        ? "Cole acima o endereço HTTPS do seu PC servidor (ex.: link do Cloudflare Tunnel) e clique em Conectar."
+        : "⚡ PC servidor desligado ou inacessível no momento.";
+    }
+    if (btnOff && cachedMe && cachedMe.autenticado) {
+      btnOff.classList.remove("hidden");
+      btnOff.onclick = async () => {
+        toast("⚡ Entrando em Modo Cache Offline com seus dados salvos neste dispositivo.");
+        await iniciarSessaoUI(cachedMe);
+      };
+    }
     mostrarTelaAuth(false);
   }
 }
+
+if (document.getElementById("btnSalvarServerUrl")) {
+  document.getElementById("btnSalvarServerUrl").onclick = () => {
+    const u = document.getElementById("authServerUrl").value.trim();
+    if (window.P3D_SYNC) P3D_SYNC.setServerUrl(u);
+    toast(u ? `Endereço do servidor salvo: ${u}` : "Usando servidor local padrão.");
+    verificarAuthInicial();
+  };
+}
+if (document.getElementById("btnSyncAgora")) {
+  document.getElementById("btnSyncAgora").onclick = () => tentarSincronizacaoAutomatica(true);
+}
+if (document.getElementById("topSyncPill")) {
+  document.getElementById("topSyncPill").onclick = () => tentarSincronizacaoAutomatica(true);
+}
+if (document.getElementById("btnConfigServidorTop")) {
+  document.getElementById("btnConfigServidorTop").onclick = () => {
+    const atual = window.P3D_SYNC ? P3D_SYNC.getServerUrl() : "";
+    const novo = prompt("Informe o endereço HTTPS do PC servidor (ex.: https://xxxx.trycloudflare.com):", atual);
+    if (novo !== null && window.P3D_SYNC) {
+      P3D_SYNC.setServerUrl(novo);
+      tentarSincronizacaoAutomatica(true);
+    }
+  };
+}
+
+// Re-sincronização automática a cada 15s e ao voltar internet/foco da aba
+setInterval(() => { tentarSincronizacaoAutomatica(false); }, 15000);
+window.addEventListener("online", () => { tentarSincronizacaoAutomatica(false); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tentarSincronizacaoAutomatica(false); });
 
 document.getElementById("setupForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const err = document.getElementById("authErr");
   err.classList.add("hidden");
   try {
-    await api("/api/auth/setup-admin", {
+    const resSetup = await api("/api/auth/setup-admin", {
       method: "POST",
       body: {
         nome_completo: document.getElementById("setupNome").value,
@@ -134,6 +375,9 @@ document.getElementById("setupForm").addEventListener("submit", async (e) => {
         senha: document.getElementById("setupSenha").value,
       },
     });
+    if (window.P3D_SYNC && resSetup.session_token) {
+      P3D_SYNC.setSessionAuth(resSetup.session_token, resSetup.csrf_token, null);
+    }
     const me = await api("/api/auth/me");
     await iniciarSessaoUI(me);
     toast("Administrador criado com sucesso!");
@@ -148,13 +392,16 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   const err = document.getElementById("authErr");
   err.classList.add("hidden");
   try {
-    await api("/api/auth/login", {
+    const resLogin = await api("/api/auth/login", {
       method: "POST",
       body: {
         login: document.getElementById("loginId").value,
         senha: document.getElementById("loginSenha").value,
       },
     });
+    if (window.P3D_SYNC && resLogin.session_token) {
+      P3D_SYNC.setSessionAuth(resLogin.session_token, resLogin.csrf_token, null);
+    }
     document.getElementById("loginSenha").value = "";
     const me = await api("/api/auth/me");
     await iniciarSessaoUI(me);
@@ -167,6 +414,7 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
 
 document.getElementById("btnLogout").onclick = async () => {
   try { await api("/api/auth/logout", { method: "POST" }); } catch (_) {}
+  if (window.P3D_SYNC) P3D_SYNC.clearSessionAuth();
   mostrarTelaAuth(false);
   toast("Sessão encerrada com segurança.");
 };

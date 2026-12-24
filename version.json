@@ -1,10 +1,10 @@
 {
-  "version": "3.3.0",
+  "version": "3.4.0",
   "released_at": "2026-12-24",
   "notes": [
-    "Pesquisa Profunda Multi-IA focada em MELHOR VALOR e MELHOR ACESSIBILIDADE (APIs reais 3D Lab, 3D Fila, 3D Prime + Bing RSS + DuckDuckGo + Google News BR).",
-    "Suporte a IAs Colaboradoras (Gemini, Groq, OpenRouter, OpenAI e Ollama em outro PC da rede) configuráveis exclusivamente pelo Administrador Único para ampliar pesquisas e destilar aprendizado para a IA local.",
-    "Motor de Auto-Aprendizado Empírico: consolida padrões reais de fornecedores, preços históricos, produtos e vendas em memória persistente SQLite (COMPARTILHADO vs ADMIN_ONLY).",
-    "Política estrita de IA: 100% para o Administrador Único e 70% operacional para os demais usuários."
+    "Hospedagem híbrida no GitHub Pages (/plataforma/) com Cache Offline Persistente (IndexedDB + Service Worker) para PC e celular.",
+    "Resiliência contra queda de energia ou PC servidor desligado: produtos, vendas e aprendizados gravados no cache local do dispositivo são transferidos automaticamente para este servidor SQLite assim que ele religa (sincronização idempotente sem duplicações).",
+    "Suporte a conexão remota segura via Cloudflare HTTPS Tunnel (sem abrir portas do roteador e mantendo Ollama 100% privado).",
+    "Mantém IA Local Real Ollama, Pesquisa Profunda Valor & Acessibilidade, Multi-IA e política 100% Administrador Único / 70% Usuários."
   ]
 }
