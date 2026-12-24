@@ -1,11 +1,10 @@
 {
-  "version": "3.1.0",
+  "version": "3.3.0",
   "released_at": "2026-12-24",
   "notes": [
-    "Estúdio 3D integrado como aba interna (Visualizador 3D, Editor, Configurador paramétrico, Conversor STL/OBJ, Preparação, Integração com fatiadores Windows, Assistente IA Ollama e Biblioteca persistente).",
-    "Garimpo Inteligente de Filamentos com fontes reais (3D Lab, 3D Fila e Busca Web RSS) e Radar de Produtos Vencedores.",
-    "Sistema multiusuário (ADMINISTRADOR, OPERADOR, CONSULTA) com hash Argon2id, proteção CSRF, força bruta e auditoria.",
-    "Armazenamento persistente em %LOCALAPPDATA%\\Plataforma3D\\dados protegido contra atualizações e desinstalações.",
-    "Instalador Windows (.exe) com atalho na Área de Trabalho, Menu Iniciar, Desinstalador e Versão Portátil."
+    "Pesquisa Profunda Multi-IA focada em MELHOR VALOR e MELHOR ACESSIBILIDADE (APIs reais 3D Lab, 3D Fila, 3D Prime + Bing RSS + DuckDuckGo + Google News BR).",
+    "Suporte a IAs Colaboradoras (Gemini, Groq, OpenRouter, OpenAI e Ollama em outro PC da rede) configuráveis exclusivamente pelo Administrador Único para ampliar pesquisas e destilar aprendizado para a IA local.",
+    "Motor de Auto-Aprendizado Empírico: consolida padrões reais de fornecedores, preços históricos, produtos e vendas em memória persistente SQLite (COMPARTILHADO vs ADMIN_ONLY).",
+    "Política estrita de IA: 100% para o Administrador Único e 70% operacional para os demais usuários."
   ]
 }

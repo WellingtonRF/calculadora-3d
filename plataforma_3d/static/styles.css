@@ -291,4 +291,28 @@ table.tbl tr:hover td { background: #f8fafc; }
 .subpanel.active { display: block; }
 @media (max-width: 640px) {
   .studio-canvas-wrap { height: 280px; }
+  #ensinarIaForm { grid-template-columns: 1fr !important; }
 }
+
+/* ---------------- IA Real (Pesquisa, Memória e Feedback) ---------------- */
+.chat-toolbar {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 6px 12px; background: var(--soft); border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.msg-meta {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(148, 163, 184, 0.25);
+  font-size: 0.72rem; color: var(--muted);
+}
+.msg-sources {
+  margin-top: 6px; padding: 6px 8px; border-radius: 8px;
+  background: rgba(37, 99, 235, 0.08); font-size: 0.75rem;
+}
+.msg-sources a { display: block; color: var(--primary); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-sources a:hover { text-decoration: underline; }
+.fb-btn {
+  border: 1px solid var(--border); background: #fff; color: var(--text);
+  border-radius: 6px; padding: 2px 7px; font-size: 0.72rem; cursor: pointer;
+}
+.fb-btn:hover { background: var(--soft); }

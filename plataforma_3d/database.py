@@ -100,10 +100,11 @@ SESSAO_HORAS = 24
 
 DEFAULT_CONFIGS: dict[str, Any] = {
     "ollama_url": os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434"),
-    "ollama_modelo": os.environ.get("OLLAMA_MODEL", ""),
-    "ollama_temperatura": 0.3,
-    "ollama_max_tokens": 900,
-    "ollama_timeout_seg": 90,
+    "ollama_modelo": os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b"),
+    "ollama_temperatura": 0.25,
+    "ollama_max_tokens": 220,
+    "ollama_num_ctx": 1024,
+    "ollama_timeout_seg": 180,
     "preco_ref_pla_kg": 95.0,
     "preco_ref_petg_kg": 105.0,
     "preco_ref_abs_kg": 100.0,
@@ -371,6 +372,70 @@ class Database:
                     criado_em TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS ia_memoria (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    categoria TEXT NOT NULL DEFAULT 'geral',
+                    chave TEXT NOT NULL,
+                    conteudo TEXT NOT NULL,
+                    fonte TEXT NOT NULL DEFAULT 'sistema',
+                    escopo TEXT NOT NULL DEFAULT 'COMPARTILHADO'
+                        CHECK (escopo IN ('ADMIN_ONLY', 'COMPARTILHADO')),
+                    status TEXT NOT NULL DEFAULT 'ativo'
+                        CHECK (status IN ('ativo', 'pendente_aprovacao', 'arquivado')),
+                    confianca REAL NOT NULL DEFAULT 0.85,
+                    acessos INTEGER NOT NULL DEFAULT 0,
+                    util_positivo INTEGER NOT NULL DEFAULT 0,
+                    util_negativo INTEGER NOT NULL DEFAULT 0,
+                    criado_por TEXT DEFAULT 'agente_ia',
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL,
+                    UNIQUE(categoria, chave, escopo)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ia_memoria_status ON ia_memoria(status, escopo, atualizado_em DESC);
+
+                CREATE TABLE IF NOT EXISTS ia_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER REFERENCES agente_chat(id) ON DELETE CASCADE,
+                    usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                    avaliacao INTEGER NOT NULL CHECK (avaliacao IN (-1, 1)),
+                    correcao TEXT DEFAULT '',
+                    criado_em TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ia_colaboradores (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nome TEXT NOT NULL UNIQUE,
+                    provedor TEXT NOT NULL CHECK (provedor IN ('gemini', 'openai_compat', 'ollama_remoto')),
+                    base_url TEXT NOT NULL,
+                    modelo TEXT NOT NULL,
+                    api_key TEXT DEFAULT '',
+                    especialidade TEXT NOT NULL DEFAULT 'pesquisa_e_analise',
+                    ativo INTEGER NOT NULL DEFAULT 1,
+                    prioridade INTEGER NOT NULL DEFAULT 10,
+                    ultimo_status TEXT DEFAULT 'nao_testado',
+                    ultima_latencia_ms INTEGER NOT NULL DEFAULT 0,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ia_pesquisas_profundas (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+                    consulta TEXT NOT NULL,
+                    objetivo TEXT NOT NULL DEFAULT 'valor_e_acessibilidade',
+                    nivel_ia_pct INTEGER NOT NULL DEFAULT 100,
+                    ias_utilizadas TEXT NOT NULL DEFAULT '',
+                    total_fontes INTEGER NOT NULL DEFAULT 0,
+                    melhor_valor_json TEXT NOT NULL DEFAULT '{}',
+                    melhor_acessibilidade_json TEXT NOT NULL DEFAULT '{}',
+                    ofertas_json TEXT NOT NULL DEFAULT '[]',
+                    sintese_ia TEXT NOT NULL DEFAULT '',
+                    aprendizados_gerados INTEGER NOT NULL DEFAULT 0,
+                    duracao_ms INTEGER NOT NULL DEFAULT 0,
+                    criado_em TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ia_pesq_data ON ia_pesquisas_profundas(criado_em DESC);
+
                 CREATE TABLE IF NOT EXISTS configuracoes (
                     chave TEXT PRIMARY KEY,
                     valor_json TEXT NOT NULL,
@@ -554,6 +619,15 @@ class Database:
         s_hash = hash_senha(senha)
         agora = self._now()
         with self._write_lock, self.connect() as conn:
+            if p == "ADMINISTRADOR":
+                ja_existe_admin = conn.execute(
+                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'ADMINISTRADOR'"
+                ).fetchone()[0]
+                if ja_existe_admin > 0:
+                    raise ValueError(
+                        "Apenas 1 ADMINISTRADOR principal é permitido no sistema. "
+                        "Cadastre novos usuários como OPERADOR ou CONSULTA."
+                    )
             try:
                 cur = conn.execute(
                     """
@@ -759,6 +833,14 @@ class Database:
 
         valores.append(usuario_id)
         with self._write_lock, self.connect() as conn:
+            # Proteção: apenas 1 administrador permitido no sistema
+            if papel is not None and papel.upper() == "ADMINISTRADOR":
+                outro_admin = conn.execute(
+                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'ADMINISTRADOR' AND id != ?",
+                    (usuario_id,),
+                ).fetchone()[0]
+                if outro_admin > 0:
+                    raise ValueError("Apenas o administrador principal pode ter o perfil ADMINISTRADOR.")
             # Proteção: não deixar o sistema sem nenhum administrador ativo
             if ativo is False or (papel is not None and papel.upper() != "ADMINISTRADOR"):
                 admins = conn.execute(
@@ -1214,12 +1296,13 @@ class Database:
                 raise ValueError("Recomendação não encontrada.")
         return dict(row)
 
-    def salvar_mensagem_chat(self, usuario_id: int, papel: str, mensagem: str, modelo_ia: str = "") -> None:
+    def salvar_mensagem_chat(self, usuario_id: int, papel: str, mensagem: str, modelo_ia: str = "") -> int:
         with self._write_lock, self.connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO agente_chat (usuario_id, papel, mensagem, modelo_ia, criado_em) VALUES (?, ?, ?, ?, ?)",
                 (usuario_id, papel, sanitizar_texto(mensagem, 4000), modelo_ia, self._now()),
             )
+            return int(cur.lastrowid)
 
     def listar_chat(self, usuario_id: int, limite: int = 30) -> list[dict]:
         with self.connect() as conn:
@@ -1228,6 +1311,414 @@ class Database:
                 (usuario_id, limite),
             ).fetchall()
         return list(reversed([dict(r) for r in rows]))
+
+    def limpar_chat(self, usuario_id: int) -> None:
+        with self._write_lock, self.connect() as conn:
+            conn.execute("DELETE FROM agente_chat WHERE usuario_id = ?", (usuario_id,))
+
+    # ------------------------------------------------------------------
+    # Memória Persistente e Aprendizado Contínuo da IA (RAG Local SQLite)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalizar_tokens(texto: str) -> list[str]:
+        import unicodedata
+        import re as _re
+        norm = unicodedata.normalize("NFKD", str(texto or "").lower())
+        sem_acento = "".join(c for c in norm if not unicodedata.combining(c))
+        tokens = _re.findall(r"[a-z0-9]{2,}", sem_acento)
+        stop = {
+            "de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas", "para", "por",
+            "com", "sem", "que", "qual", "quais", "como", "onde", "quando", "sobre", "uma",
+            "uns", "umas", "seu", "sua", "seus", "suas", "meu", "minha", "este", "esta",
+            "isso", "aqui", "mais", "menos", "muito", "pode", "quero", "preciso", "voce",
+        }
+        return [t for t in tokens if t not in stop]
+
+    def salvar_memoria_ia(
+        self,
+        categoria: str,
+        chave: str,
+        conteudo: str,
+        *,
+        fonte: str = "agente_ia",
+        escopo: str = "COMPARTILHADO",
+        status: str = "ativo",
+        confianca: float = 0.85,
+        criado_por: str = "agente_ia",
+    ) -> dict:
+        cat = sanitizar_texto(categoria or "geral", 40).lower()
+        ch = sanitizar_texto(chave or "fato", 120).lower()
+        txt = sanitizar_texto(conteudo, 1200)
+        if not txt or len(txt) < 4:
+            raise ValueError("Conteúdo do aprendizado deve ter pelo menos 4 caracteres.")
+        esc = "ADMIN_ONLY" if str(escopo).upper() == "ADMIN_ONLY" else "COMPARTILHADO"
+        st = status if status in ("ativo", "pendente_aprovacao", "arquivado") else "ativo"
+        conf = max(0.1, min(1.0, float(confianca)))
+        agora = self._now()
+
+        with self._write_lock, self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ia_memoria (
+                    categoria, chave, conteudo, fonte, escopo, status,
+                    confianca, criado_por, criado_em, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(categoria, chave, escopo) DO UPDATE SET
+                    conteudo = excluded.conteudo,
+                    fonte = excluded.fonte,
+                    status = excluded.status,
+                    confianca = MIN(1.0, MAX(ia_memoria.confianca, excluded.confianca)),
+                    criado_por = excluded.criado_por,
+                    atualizado_em = excluded.atualizado_em
+                """,
+                (cat, ch, txt, sanitizar_texto(fonte, 80), esc, st, conf, sanitizar_texto(criado_por, 60), agora, agora),
+            )
+            row = conn.execute(
+                "SELECT * FROM ia_memoria WHERE categoria = ? AND chave = ? AND escopo = ?",
+                (cat, ch, esc),
+            ).fetchone()
+        return dict(row)
+
+    def listar_memorias_ia(
+        self,
+        *,
+        incluir_admin_only: bool = False,
+        incluir_pendentes: bool = False,
+        categoria: str = "",
+        limite: int = 80,
+    ) -> list[dict]:
+        wheres = []
+        params: list[Any] = []
+        if not incluir_admin_only:
+            wheres.append("escopo = 'COMPARTILHADO'")
+        if incluir_pendentes:
+            wheres.append("status IN ('ativo', 'pendente_aprovacao')")
+        else:
+            wheres.append("status = 'ativo'")
+        if categoria:
+            wheres.append("categoria = ?")
+            params.append(categoria.strip().lower())
+        sql = f"SELECT * FROM ia_memoria WHERE {' AND '.join(wheres)} ORDER BY atualizado_em DESC, id DESC LIMIT ?"
+        params.append(int(limite))
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def buscar_memorias_relevantes(
+        self,
+        consulta: str,
+        *,
+        incluir_admin_only: bool = False,
+        limite: int = 6,
+    ) -> list[dict]:
+        """Recuperação local (RAG) por relevância lexical + confiança + recência + feedback."""
+        candidatas = self.listar_memorias_ia(
+            incluir_admin_only=incluir_admin_only,
+            incluir_pendentes=False,
+            limite=250,
+        )
+        if not candidatas:
+            return []
+        q_tokens = set(self._normalizar_tokens(consulta))
+        ranqueadas: list[tuple[float, dict]] = []
+        for idx, mem in enumerate(candidatas):
+            m_tokens = set(self._normalizar_tokens(f"{mem['categoria']} {mem['chave']} {mem['conteudo']}"))
+            inter = len(q_tokens & m_tokens) if q_tokens else 0
+            # Recência leve + boost por regra de negócio/correção + feedback positivo
+            score = float(inter) * 3.0
+            if q_tokens and m_tokens:
+                score += (inter / max(1, len(q_tokens))) * 2.5
+            if mem["categoria"] in ("regra_negocio", "correcao_usuario"):
+                score += 1.2
+            score += float(mem.get("confianca", 0.8)) * 0.8
+            score += min(1.5, float(mem.get("util_positivo", 0)) * 0.3)
+            score -= min(2.0, float(mem.get("util_negativo", 0)) * 0.5)
+            score += max(0.0, 0.5 - idx * 0.01)
+            if inter > 0 or mem["categoria"] in ("regra_negocio", "correcao_usuario"):
+                ranqueadas.append((score, mem))
+
+        ranqueadas.sort(key=lambda x: x[0], reverse=True)
+        selecionadas = [m for _, m in ranqueadas[:limite]]
+        if not selecionadas and candidatas:
+            selecionadas = candidatas[: min(3, limite)]
+
+        if selecionadas:
+            ids = [m["id"] for m in selecionadas]
+            with self._write_lock, self.connect() as conn:
+                conn.executemany("UPDATE ia_memoria SET acessos = acessos + 1 WHERE id = ?", [(i,) for i in ids])
+        return selecionadas
+
+    def gerenciar_memoria_ia(self, mem_id: int, acao: str) -> dict | None:
+        acao = str(acao or "").strip().lower()
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
+            if not row:
+                raise ValueError("Memória não encontrada.")
+            if acao == "excluir":
+                conn.execute("DELETE FROM ia_memoria WHERE id = ?", (mem_id,))
+                return None
+            if acao == "aprovar":
+                conn.execute(
+                    "UPDATE ia_memoria SET status = 'ativo', atualizado_em = ? WHERE id = ?",
+                    (self._now(), mem_id),
+                )
+            elif acao == "arquivar":
+                conn.execute(
+                    "UPDATE ia_memoria SET status = 'arquivado', atualizado_em = ? WHERE id = ?",
+                    (self._now(), mem_id),
+                )
+            elif acao == "restringir_admin":
+                conn.execute(
+                    "UPDATE ia_memoria SET escopo = 'ADMIN_ONLY', atualizado_em = ? WHERE id = ?",
+                    (self._now(), mem_id),
+                )
+            elif acao == "compartilhar":
+                conn.execute(
+                    "UPDATE ia_memoria SET escopo = 'COMPARTILHADO', atualizado_em = ? WHERE id = ?",
+                    (self._now(), mem_id),
+                )
+            else:
+                raise ValueError("Ação inválida. Use: aprovar, arquivar, excluir, restringir_admin ou compartilhar.")
+            upd = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
+        return dict(upd) if upd else None
+
+    def registrar_feedback_ia(
+        self,
+        chat_id: int,
+        usuario_id: int,
+        avaliacao: int,
+        correcao: str,
+        usuario_papel: str,
+        username: str,
+    ) -> dict:
+        av = 1 if int(avaliacao) >= 0 else -1
+        corr = sanitizar_texto(correcao, 800)
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            msg = conn.execute(
+                "SELECT * FROM agente_chat WHERE id = ? AND usuario_id = ?",
+                (chat_id, usuario_id),
+            ).fetchone()
+            if not msg:
+                raise ValueError("Mensagem de chat não encontrada para este usuário.")
+            conn.execute(
+                "INSERT INTO ia_feedback (chat_id, usuario_id, avaliacao, correcao, criado_em) VALUES (?, ?, ?, ?, ?)",
+                (chat_id, usuario_id, av, corr, agora),
+            )
+
+        memoria_criada = None
+        if corr:
+            is_admin = str(usuario_papel).upper() == "ADMINISTRADOR"
+            memoria_criada = self.salvar_memoria_ia(
+                categoria="correcao_usuario",
+                chave=f"correcao_chat_{chat_id}",
+                conteudo=corr,
+                fonte="feedback_admin" if is_admin else "feedback_usuario",
+                escopo="COMPARTILHADO",
+                status="ativo" if is_admin else "pendente_aprovacao",
+                confianca=0.95 if is_admin else 0.75,
+                criado_por=username,
+            )
+        return {"ok": True, "avaliacao": av, "memoria_criada": memoria_criada}
+
+    def estatisticas_memoria_ia(self, incluir_admin_only: bool = False) -> dict:
+        with self.connect() as conn:
+            if incluir_admin_only:
+                ativas = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo'").fetchone()[0])
+                pendentes = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'pendente_aprovacao'").fetchone()[0])
+                admin_only = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo' AND escopo = 'ADMIN_ONLY'").fetchone()[0])
+            else:
+                ativas = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo' AND escopo = 'COMPARTILHADO'").fetchone()[0])
+                pendentes = 0
+                admin_only = 0
+            positivos = int(conn.execute("SELECT COUNT(*) FROM ia_feedback WHERE avaliacao = 1").fetchone()[0])
+            negativos = int(conn.execute("SELECT COUNT(*) FROM ia_feedback WHERE avaliacao = -1").fetchone()[0])
+        return {
+            "memorias_ativas": ativas,
+            "memorias_pendentes": pendentes,
+            "memorias_admin_only": admin_only,
+            "feedback_positivo": positivos,
+            "feedback_negativo": negativos,
+        }
+
+    def reforcar_memoria_ia(self, mem_id: int, positivo: bool = True) -> dict | None:
+        """Reforça ou reduz a confiança de um conhecimento aprendido (aprendizado por reforço)."""
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
+            if not row:
+                return None
+            if positivo:
+                conn.execute(
+                    """
+                    UPDATE ia_memoria
+                    SET util_positivo = util_positivo + 1,
+                        confianca = MIN(1.0, confianca + 0.05),
+                        atualizado_em = ?
+                    WHERE id = ?
+                    """,
+                    (self._now(), mem_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE ia_memoria
+                    SET util_negativo = util_negativo + 1,
+                        confianca = MAX(0.15, confianca - 0.12),
+                        atualizado_em = ?
+                    WHERE id = ?
+                    """,
+                    (self._now(), mem_id),
+                )
+            upd = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
+        return dict(upd) if upd else None
+
+    # ------------------------------------------------------------------
+    # IAs Colaboradoras (Multi-IA: Gemini, Groq, OpenRouter, OpenAI, Ollama Rede)
+    # ------------------------------------------------------------------
+    def salvar_colaborador_ia(self, dados: dict) -> dict:
+        nome = sanitizar_texto(dados.get("nome", ""), 80)
+        provedor = str(dados.get("provedor", "openai_compat")).strip().lower()
+        base_url = sanitizar_texto(dados.get("base_url", ""), 260).rstrip("/")
+        modelo = sanitizar_texto(dados.get("modelo", ""), 120)
+        api_key = str(dados.get("api_key", "") or "").strip()
+        especialidade = sanitizar_texto(dados.get("especialidade", "pesquisa_e_analise"), 60) or "pesquisa_e_analise"
+        ativo = 1 if dados.get("ativo", True) else 0
+        prioridade = max(1, min(100, int(dados.get("prioridade", 10) or 10)))
+
+        if not nome or len(nome) < 2:
+            raise ValueError("Informe um nome para a IA colaboradora (ex.: Gemini Flash ou Groq Llama).")
+        if provedor not in ("gemini", "openai_compat", "ollama_remoto"):
+            raise ValueError("Provedor inválido. Use: gemini, openai_compat ou ollama_remoto.")
+        if not base_url.startswith(("http://", "https://")):
+            raise ValueError("URL base deve começar com http:// ou https://.")
+        if not modelo:
+            raise ValueError("Informe o nome do modelo da IA colaboradora.")
+
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            existente = conn.execute("SELECT id, api_key FROM ia_colaboradores WHERE nome = ?", (nome,)).fetchone()
+            # Se o admin atualizar sem reenviar a chave, preserva a chave salva
+            chave_final = api_key if (api_key and not api_key.startswith("****")) else (existente["api_key"] if existente else "")
+            if existente:
+                conn.execute(
+                    """
+                    UPDATE ia_colaboradores
+                    SET provedor = ?, base_url = ?, modelo = ?, api_key = ?,
+                        especialidade = ?, ativo = ?, prioridade = ?, atualizado_em = ?
+                    WHERE id = ?
+                    """,
+                    (provedor, base_url, modelo, chave_final, especialidade, ativo, prioridade, agora, existente["id"]),
+                )
+                cid = existente["id"]
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ia_colaboradores (
+                        nome, provedor, base_url, modelo, api_key, especialidade,
+                        ativo, prioridade, criado_em, atualizado_em
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (nome, provedor, base_url, modelo, chave_final, especialidade, ativo, prioridade, agora, agora),
+                )
+                cid = cur.lastrowid
+            row = conn.execute("SELECT * FROM ia_colaboradores WHERE id = ?", (cid,)).fetchone()
+        return self._mascarar_colaborador(dict(row))
+
+    @staticmethod
+    def _mascarar_colaborador(d: dict, incluir_chave_real: bool = False) -> dict:
+        out = dict(d)
+        chave = str(out.get("api_key") or "")
+        out["tem_api_key"] = bool(chave)
+        if not incluir_chave_real:
+            out["api_key"] = f"****{chave[-4:]}" if len(chave) >= 4 else ("****" if chave else "")
+        return out
+
+    def listar_colaboradores_ia(self, *, apenas_ativos: bool = False, incluir_chave_real: bool = False) -> list[dict]:
+        sql = "SELECT * FROM ia_colaboradores"
+        if apenas_ativos:
+            sql += " WHERE ativo = 1"
+        sql += " ORDER BY prioridade ASC, id ASC"
+        with self.connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [self._mascarar_colaborador(dict(r), incluir_chave_real=incluir_chave_real) for r in rows]
+
+    def obter_colaborador_ia(self, colab_id: int, *, incluir_chave_real: bool = False) -> dict:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM ia_colaboradores WHERE id = ?", (colab_id,)).fetchone()
+        if not row:
+            raise ValueError("IA colaboradora não encontrada.")
+        return self._mascarar_colaborador(dict(row), incluir_chave_real=incluir_chave_real)
+
+    def atualizar_status_colaborador_ia(self, colab_id: int, status: str, latencia_ms: int = 0) -> None:
+        with self._write_lock, self.connect() as conn:
+            conn.execute(
+                "UPDATE ia_colaboradores SET ultimo_status = ?, ultima_latencia_ms = ?, atualizado_em = ? WHERE id = ?",
+                (sanitizar_texto(status, 120), int(latencia_ms), self._now(), colab_id),
+            )
+
+    def excluir_colaborador_ia(self, colab_id: int) -> None:
+        with self._write_lock, self.connect() as conn:
+            conn.execute("DELETE FROM ia_colaboradores WHERE id = ?", (colab_id,))
+
+    # ------------------------------------------------------------------
+    # Histórico de Pesquisas Profundas (Valor & Acessibilidade Multi-IA)
+    # ------------------------------------------------------------------
+    def salvar_pesquisa_profunda(self, dados: dict) -> dict:
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ia_pesquisas_profundas (
+                    usuario_id, consulta, objetivo, nivel_ia_pct, ias_utilizadas,
+                    total_fontes, melhor_valor_json, melhor_acessibilidade_json,
+                    ofertas_json, sintese_ia, aprendizados_gerados, duracao_ms, criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dados.get("usuario_id"),
+                    sanitizar_texto(dados.get("consulta", ""), 260),
+                    sanitizar_texto(dados.get("objetivo", "valor_e_acessibilidade"), 60),
+                    int(dados.get("nivel_ia_pct", 100)),
+                    sanitizar_texto(dados.get("ias_utilizadas", ""), 240),
+                    int(dados.get("total_fontes", 0)),
+                    json.dumps(dados.get("melhor_valor") or {}, ensure_ascii=False),
+                    json.dumps(dados.get("melhor_acessibilidade") or {}, ensure_ascii=False),
+                    json.dumps(dados.get("ofertas") or [], ensure_ascii=False),
+                    sanitizar_texto(dados.get("sintese_ia", ""), 5000),
+                    int(dados.get("aprendizados_gerados", 0)),
+                    int(dados.get("duracao_ms", 0)),
+                    agora,
+                ),
+            )
+            row = conn.execute("SELECT * FROM ia_pesquisas_profundas WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._deserializar_pesquisa_profunda(dict(row))
+
+    @staticmethod
+    def _deserializar_pesquisa_profunda(d: dict) -> dict:
+        for campo_json, campo_out, padrao in (
+            ("melhor_valor_json", "melhor_valor", {}),
+            ("melhor_acessibilidade_json", "melhor_acessibilidade", {}),
+            ("ofertas_json", "ofertas", []),
+        ):
+            try:
+                d[campo_out] = json.loads(d.get(campo_json) or json.dumps(padrao))
+            except json.JSONDecodeError:
+                d[campo_out] = padrao
+        return d
+
+    def listar_pesquisas_profundas(self, *, apenas_usuario_id: int | None = None, limite: int = 20) -> list[dict]:
+        with self.connect() as conn:
+            if apenas_usuario_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM ia_pesquisas_profundas WHERE usuario_id = ? ORDER BY id DESC LIMIT ?",
+                    (apenas_usuario_id, limite),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM ia_pesquisas_profundas ORDER BY id DESC LIMIT ?",
+                    (limite,),
+                ).fetchall()
+        return [self._deserializar_pesquisa_profunda(dict(r)) for r in rows]
 
     def salvar_relatorio(self, tipo: str, titulo: str, resumo: str, conteudo_md: str, gerado_por: str, modelo_ia: str = "") -> dict:
         with self._write_lock, self.connect() as conn:

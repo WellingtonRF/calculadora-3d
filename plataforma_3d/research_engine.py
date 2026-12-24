@@ -227,8 +227,340 @@ def _buscar_bing_rss(query: str, limite: int = 8) -> list[dict]:
         link = (item.findtext("link") or "").strip()
         desc = html.unescape((item.findtext("description") or "").strip())
         if titulo and link:
-            resultados.append({"titulo": titulo, "link": link, "descricao": desc})
+            resultados.append({"titulo": titulo, "link": link, "descricao": desc, "fonte": "Bing Web"})
     return resultados
+
+
+def _buscar_duckduckgo_html(query: str, limite: int = 6) -> list[dict]:
+    """Consulta pública no DuckDuckGo HTML (fallback real da web)."""
+    url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}&kl=br-pt"
+    raw = _http_get(url, timeout=8.0)
+    resultados: list[dict] = []
+    blocos = re.findall(
+        r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=<a[^>]*class="result__a"|\Z)',
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for href, title_html, resto in blocos[:limite]:
+        titulo = html.unescape(re.sub(r"<[^>]+>", "", title_html)).strip()
+        link = html.unescape(href).strip()
+        if "uddg=" in link:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            if qs.get("uddg"):
+                link = urllib.parse.unquote(qs["uddg"][0])
+        m_snip = re.search(r'class="result__snippet"[^>]*>(.*?)</', resto, flags=re.IGNORECASE | re.DOTALL)
+        desc = html.unescape(re.sub(r"<[^>]+>", "", m_snip.group(1))).strip() if m_snip else ""
+        if titulo and link.startswith("http"):
+            resultados.append({"titulo": titulo[:160], "link": link, "descricao": desc[:320], "fonte": "DuckDuckGo"})
+    return resultados
+
+
+LOJAS_WOOCOMMERCE_BR: list[tuple[str, str]] = [
+    ("3D Lab", "https://3dlab.com.br"),
+    ("3D Fila", "https://3dfila.com.br"),
+    ("3D Prime", "https://www.3dprime.com.br"),
+]
+
+DOMINIOS_ALTA_ACESSIBILIDADE_BR: dict[str, str] = {
+    "3dlab.com.br": "Loja especializada 3D BR (API estoque real)",
+    "3dfila.com.br": "Loja especializada 3D BR (API estoque real)",
+    "3dprime.com.br": "Loja especializada 3D BR (API estoque real)",
+    "mercadolivre.com.br": "Marketplace BR (entrega rápida / Full)",
+    "produto.mercadolivre.com.br": "Marketplace BR (entrega rápida / Full)",
+    "shopee.com.br": "Marketplace BR (cupons / frete acessível)",
+    "amazon.com.br": "Marketplace BR (Prime / entrega ampla)",
+    "magazineluiza.com.br": "Varejo nacional BR",
+    "kabum.com.br": "Varejo tech nacional BR",
+    "voolt3d.com.br": "Fabricante nacional de filamentos 3D",
+    "gtmax3d.com.br": "Fabricante nacional 3D",
+    "slim3d.com.br": "Loja especializada 3D BR",
+    "national3d.com.br": "Fabricante nacional de filamentos 3D",
+}
+
+
+def _buscar_google_news_rss(query: str, limite: int = 5) -> list[dict]:
+    """Consulta real no Google News Brasil RSS para tendências e novidades."""
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+    xml_txt = _http_get(url, timeout=7.0)
+    root = ET.fromstring(xml_txt)
+    out = []
+    for item in root.findall(".//item")[:limite]:
+        titulo = html.unescape((item.findtext("title") or "").strip())
+        link = (item.findtext("link") or "").strip()
+        pub = (item.findtext("pubDate") or "").strip()
+        if titulo and link:
+            out.append({
+                "titulo": titulo[:160],
+                "link": link,
+                "descricao": f"Notícia/tendência ({pub[:16]})" if pub else "Notícia/tendência BR",
+                "dominio": "news.google.com",
+                "fonte": "Google News BR",
+            })
+    return out
+
+
+def _buscar_woocommerce_geral(fornecedor: str, base_url: str, consulta: str, limite: int = 6) -> list[dict]:
+    """Busca qualquer item (filamento, bico, peça, acessório, impressora) na API pública WooCommerce."""
+    termo = urllib.parse.quote(consulta.strip()[:80])
+    url = f"{base_url}/wp-json/wc/store/v1/products?search={termo}&orderby=price&order=asc&per_page={limite}"
+    raw = _http_get(url, timeout=7.0)
+    items = json.loads(raw)
+    if not isinstance(items, list):
+        return []
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    dom = urllib.parse.urlparse(base_url).netloc.replace("www.", "")
+    out: list[dict] = []
+    for it in items:
+        em_estoque = bool(it.get("is_in_stock", False))
+        nome = html.unescape(str(it.get("name", ""))).strip()
+        if not nome:
+            continue
+        prices = it.get("prices") or {}
+        minor = int(prices.get("currency_minor_unit") or 2)
+        divisor = 10 ** minor
+        price_range = prices.get("price_range") or {}
+        preco_base = int(prices.get("price") or 0) / divisor
+        preco_max = int(price_range.get("max_amount") or 0) / divisor if price_range.get("max_amount") else 0.0
+        peso_g, multi_com_1kg = _extrair_peso_g(nome, it.get("attributes"))
+        if multi_com_1kg and preco_max > preco_base and preco_base < 40.0:
+            preco = preco_max
+            peso_g = 1000.0
+        else:
+            preco = preco_base
+        if preco <= 0:
+            preco = None
+        eh_filamento = "filamento" in nome.lower()
+        preco_kg = round(preco / (peso_g / 1000.0), 2) if (preco and eh_filamento and peso_g >= 100) else None
+        if eh_filamento and preco_kg is not None and preco_kg < 30.0:
+            continue
+        out.append({
+            "titulo": nome[:160],
+            "fornecedor": fornecedor,
+            "dominio": dom,
+            "link": str(it.get("permalink", base_url)),
+            "preco": round(preco, 2) if preco is not None else None,
+            "preco_por_kg": preco_kg,
+            "frete": "Calculado no checkout (CEP)",
+            "em_estoque": em_estoque,
+            "disponibilidade": "Em estoque (confirmado via API da loja)" if em_estoque else "Sem estoque no momento",
+            "descricao": html.unescape(re.sub(r"<[^>]+>", " ", str(it.get("short_description") or "")))[:200].strip(),
+            "fonte": f"API Loja {fornecedor}",
+            "consultado_em": agora,
+        })
+    return out
+
+
+def _avaliar_acessibilidade_e_valor(ofertas: list[dict]) -> list[dict]:
+    """
+    Calcula pontuações REAIS e transparentes de:
+    - Acessibilidade (0..100): estoque confirmado na API, loja BR confiável, sinais reais de entrega/compra fácil e preço transparente.
+    - Valor (0..100): competitividade relativa entre os preços reais encontrados (nunca inventa preço).
+    - Equilíbrio geral (0..100): 55% valor + 45% acessibilidade.
+    """
+    precos_validos = [float(o["preco_por_kg"] or o["preco"]) for o in ofertas if (o.get("preco_por_kg") or o.get("preco"))]
+    p_min = min(precos_validos) if precos_validos else None
+    p_max = max(precos_validos) if precos_validos else None
+
+    for o in ofertas:
+        dom = str(o.get("dominio") or "").lower()
+        txt = f"{o.get('titulo','')} {o.get('descricao','')} {o.get('disponibilidade','')}".lower()
+        motivos_acess: list[str] = []
+        acess = 15  # base por link direto acessível
+
+        if o.get("em_estoque") is True:
+            acess += 30
+            motivos_acess.append("estoque confirmado na API")
+        elif o.get("em_estoque") is False:
+            acess -= 20
+            motivos_acess.append("sem estoque")
+
+        for d_chave, d_desc in DOMINIOS_ALTA_ACESSIBILIDADE_BR.items():
+            if d_chave in dom:
+                acess += 25
+                motivos_acess.append(d_desc)
+                break
+
+        if any(w in txt for w in ("frete grátis", "frete gratis", "entrega rápida", "entrega rapida", "envio imediato", "pronta entrega", "full", "prime")):
+            acess += 15
+            motivos_acess.append("entrega facilitada/rápida citada")
+
+        if any(w in txt for w in ("pix", "sem juros", "parcel", "desconto", "cupom", "retira", "oficial")):
+            acess += 10
+            motivos_acess.append("facilidade de pagamento/loja oficial")
+
+        ref_preco = o.get("preco_por_kg") or o.get("preco")
+        if ref_preco is not None:
+            acess += 10
+            motivos_acess.append("preço transparente")
+            if p_min is not None and p_max is not None and p_max > p_min:
+                valor = round(100.0 - ((float(ref_preco) - p_min) / (p_max - p_min)) * 65.0, 1)
+            else:
+                valor = 85.0
+        else:
+            valor = None
+
+        acess = max(5, min(100, int(acess)))
+        if valor is not None:
+            geral = round(valor * 0.55 + acess * 0.45, 1)
+        else:
+            geral = round(acess * 0.55, 1)
+
+        o["score_acessibilidade"] = acess
+        o["score_valor"] = valor
+        o["score_geral"] = geral
+        o["motivos_acessibilidade"] = ", ".join(motivos_acess) if motivos_acess else "link público direto"
+
+    ofertas.sort(key=lambda x: (1 if x.get("em_estoque") is False else 0, -(x.get("score_geral") or 0), x.get("preco") or 999999.0))
+    return ofertas
+
+
+def pesquisar_valor_e_acessibilidade(
+    consulta: str,
+    *,
+    max_fontes_web: int = 8,
+    incluir_lojas_api: bool = True,
+    incluir_noticias: bool = True,
+) -> dict[str, Any]:
+    """
+    Motor autônomo multi-fonte que busca o MELHOR VALOR e a MELHOR ACESSIBILIDADE:
+    - Expande automaticamente a consulta em múltiplos ângulos (preço, acessibilidade/entrega, lojas BR via API, notícias).
+    - Consulta em paralelo: APIs reais 3D Lab, 3D Fila, 3D Prime + Bing RSS + DuckDuckGo + Google News BR.
+    - Nunca inventa preços, frete ou disponibilidade.
+    """
+    q = str(consulta or "").strip()
+    if not q:
+        raise ValueError("Informe o que deseja pesquisar.")
+
+    t0 = time.monotonic()
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ofertas: list[dict] = []
+    noticias: list[dict] = []
+    erros: list[str] = []
+    fontes_consultadas: list[str] = []
+
+    q_preco = f'{q} "R$" comprar brasil'
+    q_acess = f"{q} pronta entrega frete loja brasil"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs: list[tuple[str, str, concurrent.futures.Future]] = []
+        if incluir_lojas_api:
+            for nome_loja, url_loja in LOJAS_WOOCOMMERCE_BR:
+                fontes_consultadas.append(f"API {nome_loja}")
+                futs.append(("api", nome_loja, pool.submit(_buscar_woocommerce_geral, nome_loja, url_loja, q, 6)))
+
+        fontes_consultadas.extend(["Bing Web (Preço)", "Bing/DDG (Acessibilidade)"])
+        futs.append(("web", "Busca Preço", pool.submit(pesquisar_web_real, q_preco, max(2, max_fontes_web // 2 + 1))))
+        futs.append(("web", "Busca Acessibilidade", pool.submit(pesquisar_web_real, q_acess, max(2, max_fontes_web // 2))))
+        if incluir_noticias:
+            fontes_consultadas.append("Google News BR")
+            futs.append(("news", "Google News BR", pool.submit(_buscar_google_news_rss, q, 4)))
+
+        for tipo, label, fut in futs:
+            try:
+                res = fut.result()
+                if tipo == "api":
+                    ofertas.extend(res)
+                elif tipo == "news":
+                    noticias.extend(res)
+                else:
+                    for it in res:
+                        txt_full = f"{it['titulo']} {it['descricao']}"
+                        precos = []
+                        for m in _PRECO_BR_RE.findall(txt_full):
+                            try:
+                                v = float(m.replace(".", "").replace(",", "."))
+                                if 5.0 <= v <= 15000.0:
+                                    precos.append(v)
+                            except ValueError:
+                                pass
+                        preco_obs = min(precos) if precos else None
+                        peso_g, _ = _extrair_peso_g(txt_full)
+                        eh_fil = "filamento" in txt_full.lower() or any(w in q.lower() for w in ("pla", "petg", "abs", "tpu", "filamento"))
+                        preco_kg = round(preco_obs / (peso_g / 1000.0), 2) if (preco_obs and eh_fil and 200 <= peso_g <= 5000) else None
+                        ofertas.append({
+                            "titulo": it["titulo"],
+                            "fornecedor": it["dominio"],
+                            "dominio": it["dominio"],
+                            "link": it["link"],
+                            "preco": round(preco_obs, 2) if preco_obs is not None else None,
+                            "preco_por_kg": preco_kg,
+                            "frete": "Não informado no snippet (confirmar no link)",
+                            "em_estoque": None,
+                            "disponibilidade": "Preço observado na web (confirmar disponibilidade no site)" if preco_obs else "Consultar preço e estoque no link",
+                            "descricao": it["descricao"],
+                            "fonte": f"{it['fonte']} ({label})",
+                            "consultado_em": agora,
+                        })
+            except Exception as exc:
+                erros.append(f"{label}: {exc}")
+
+    # Deduplica por link
+    vistos: set[str] = set()
+    unicas: list[dict] = []
+    for o in ofertas:
+        lk = o["link"].split("?")[0].rstrip("/")
+        if lk not in vistos:
+            vistos.add(lk)
+            unicas.append(o)
+
+    ranqueadas = _avaliar_acessibilidade_e_valor(unicas)[: max(6, max_fontes_web * 2)]
+
+    com_preco = [o for o in ranqueadas if (o.get("preco_por_kg") or o.get("preco")) is not None and o.get("em_estoque") is not False]
+    melhor_valor = min(com_preco, key=lambda x: float(x.get("preco_por_kg") or x["preco"])) if com_preco else None
+    melhor_acessibilidade = max(ranqueadas, key=lambda x: (x.get("score_acessibilidade", 0), x.get("score_geral", 0))) if ranqueadas else None
+    melhor_equilibrio = ranqueadas[0] if ranqueadas else None
+
+    return {
+        "consulta": q,
+        "consultado_em": agora,
+        "fontes_consultadas": fontes_consultadas,
+        "total_resultados": len(ranqueadas),
+        "com_preco_verificado": len(com_preco),
+        "melhor_valor": melhor_valor,
+        "melhor_acessibilidade": melhor_acessibilidade,
+        "melhor_equilibrio": melhor_equilibrio,
+        "ofertas": ranqueadas,
+        "noticias": noticias[:4],
+        "erros": erros,
+        "duracao_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def pesquisar_web_real(consulta: str, limite: int = 5) -> list[dict]:
+    """
+    Executa pesquisa real na web pública em português (Bing RSS + fallback DuckDuckGo).
+    Nunca inventa resultados ou URLs.
+    """
+    q = str(consulta or "").strip()
+    if not q:
+        return []
+    limite = max(1, min(8, int(limite)))
+    itens: list[dict] = []
+    vistos: set[str] = set()
+
+    for buscador in (_buscar_bing_rss, _buscar_duckduckgo_html):
+        if len(itens) >= limite:
+            break
+        try:
+            achados = buscador(q, limite=limite)
+            for it in achados:
+                url = str(it.get("link", "")).strip()
+                if not url.startswith("http") or url in vistos:
+                    continue
+                vistos.add(url)
+                dom = urllib.parse.urlparse(url).netloc.replace("www.", "")
+                itens.append({
+                    "titulo": str(it.get("titulo", ""))[:160],
+                    "link": url,
+                    "descricao": str(it.get("descricao", ""))[:320],
+                    "dominio": dom,
+                    "fonte": it.get("fonte", "Web"),
+                })
+                if len(itens) >= limite:
+                    break
+        except Exception:
+            continue
+    return itens
 
 
 def _buscar_filamentos_bing(material: str, preco_ref_kg: float) -> list[dict]:
@@ -301,11 +633,11 @@ def executar_garimpo_filamentos(
         return mapa.get(mat.upper(), 100.0)
 
     tarefas = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         for mat in lista_mat:
             ref_kg = _ref_por_material(mat)
-            tarefas.append((f"3D Lab ({mat})", pool.submit(_buscar_woocommerce_store, "3D Lab", "https://3dlab.com.br", mat, ref_kg)))
-            tarefas.append((f"3D Fila ({mat})", pool.submit(_buscar_woocommerce_store, "3D Fila", "https://3dfila.com.br", mat, ref_kg)))
+            for nome_loja, url_loja in LOJAS_WOOCOMMERCE_BR:
+                tarefas.append((f"{nome_loja} ({mat})", pool.submit(_buscar_woocommerce_store, nome_loja, url_loja, mat, ref_kg)))
             tarefas.append((f"Web RSS ({mat})", pool.submit(_buscar_filamentos_bing, mat, ref_kg)))
 
         for nome_t, fut in tarefas:
@@ -330,7 +662,11 @@ def executar_garimpo_filamentos(
     # Atualiza status dos fornecedores
     agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with db._write_lock, db.connect() as conn:
-        for forn in ("3D Lab", "3D Fila"):
+        for forn, url_f in LOJAS_WOOCOMMERCE_BR:
+            conn.execute(
+                "INSERT OR IGNORE INTO fornecedores (nome, site_url, tipo_fonte) VALUES (?, ?, ?)",
+                (forn, url_f, "woocommerce_api"),
+            )
             qtd_f = sum(1 for o in unicas if o["fornecedor"] == forn)
             conn.execute(
                 "UPDATE fornecedores SET ultima_consulta = ?, status_consulta = ? WHERE nome = ?",
@@ -347,6 +683,30 @@ def executar_garimpo_filamentos(
             f"{melhor['nome_produto']} em {melhor['fornecedor']} — economia estimada de R$ {melhor['economia_estimada']:.2f}/kg frente à sua referência.",
             "#garimpo",
         )
+
+    # Consolida aprendizado automático na memória da IA (melhor oferta real por material)
+    melhores_por_mat: dict[str, dict] = {}
+    for o in unicas:
+        if o.get("preco_por_kg") is not None and o["tipo_material"] not in melhores_por_mat:
+            melhores_por_mat[o["tipo_material"]] = o
+    for mat, m_of in melhores_por_mat.items():
+        try:
+            db.salvar_memoria_ia(
+                categoria="filamento",
+                chave=f"menor_preco_{mat.lower()}",
+                conteudo=(
+                    f"Menor preço real encontrado para filamento {mat}: R$ {m_of['preco_por_kg']:.2f}/kg "
+                    f"({m_of['nome_produto']} - {m_of['marca']}) em {m_of['fornecedor']} "
+                    f"(consultado em {m_of['consultado_em']}, link: {m_of['link_compra']})."
+                ),
+                fonte="garimpo_filamentos",
+                escopo="COMPARTILHADO",
+                status="ativo",
+                confianca=0.92,
+                criado_por="agente_ia",
+            )
+        except Exception:
+            pass
 
     ms = int((time.monotonic() - t0) * 1000)
     resumo = f"Garimpo ({', '.join(lista_mat)}): {salvos} oferta(s) reais registradas, {len(boas)} abaixo da referência."
@@ -547,6 +907,27 @@ def executar_radar_produtos(
             f"{top['nome']} ({top['classificacao']}) — preço sugerido R$ {top['preco_sugerido']:.2f}, margem estimada {top['margem_estimada']:.1f}%.",
             "#radar",
         )
+
+    # Consolida aprendizado automático do Radar na memória da IA
+    for op in excelentes[:4]:
+        try:
+            slug_cat = re.sub(r"[^a-z0-9]+", "_", op["categoria"].lower()).strip("_")[:50]
+            db.salvar_memoria_ia(
+                categoria="produto",
+                chave=f"radar_{slug_cat}",
+                conteudo=(
+                    f"Oportunidade real no Radar ({op['categoria']}): {op['nome']} — {op['classificacao']}. "
+                    f"Preço sugerido R$ {op['preco_sugerido']:.2f}, custo fab. R$ {op['custo_fabricacao']:.2f}, "
+                    f"peso {op['peso_estimado_g']}g, tempo {op['tempo_estimado_h']}h. {op['indicios_procura']}"
+                ),
+                fonte="radar_produtos",
+                escopo="COMPARTILHADO",
+                status="ativo",
+                confianca=0.88,
+                criado_por="agente_ia",
+            )
+        except Exception:
+            pass
 
     ms = int((time.monotonic() - t0) * 1000)
     db.registrar_atividade_agente(

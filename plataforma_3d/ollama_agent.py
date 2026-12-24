@@ -1,15 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-Agente Local de Inteligência Artificial integrado ao Ollama.
-- Endereço e modelo totalmente configuráveis (sem hardcode).
-- Limite de concorrência (Semaphore(1)) para respeitar CPU/RAM do servidor.
-- Isolamento de segurança: sem acesso ao terminal, arquivos pessoais ou ações
-  críticas automáticas — recomendações exigem aprovação do ADMINISTRADOR.
+Agente Local REAL de Inteligência Artificial integrado ao Ollama.
+- Zero simulações: toda resposta de IA é gerada pelo modelo local real no Ollama.
+- Otimizado para hardware modesto (4 GB RAM / CPU): num_ctx controlado, num_thread e keep_alive.
+- Pesquisa Real integrada: consulta fontes públicas ao vivo (Bing RSS / DuckDuckGo / APIs de lojas)
+  sem jamais inventar preços, links ou dados.
+- Aprendizado Contínuo Persistente (SQLite + RAG local):
+  aprende com pesquisas web, Garimpo, Radar, ensino direto e feedback (👍/👎 + correções).
+- Política de Capacidade Estrita no Servidor:
+  * ADMINISTRADOR: 100% da capacidade (dados financeiros completos, auditoria, pesquisa ampliada,
+    ensino imediato, memórias privadas + compartilhadas, orçamento total de contexto/tokens).
+  * USUÁRIOS (OPERADOR / CONSULTA): 70% da capacidade (modo operacional e técnico, sem acesso
+    a faturamento total, lucro líquido global, margens confidenciais, dados administrativos ou
+    memórias ADMIN_ONLY; sugestões de aprendizado passam por aprovação do Administrador).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import time
 from typing import Any
@@ -18,7 +28,90 @@ import urllib.request
 
 from .calculator import moeda, percentual_br
 from .database import Database
+from .research_engine import pesquisar_valor_e_acessibilidade, pesquisar_web_real
 from .security import tem_permissao
+
+_KEYWORDS_VALOR_ACESS = (
+    "melhor valor", "mais barato", "menor preco", "menor preço", "onde comprar",
+    "acessibilidade", "mais acessivel", "mais acessível", "custo beneficio", "custo-beneficio",
+    "custo-benefício", "comparar preco", "comparar preço", "melhor fornecedor", "pronta entrega",
+    "frete", "estoque", "comprar filamento", "preco filamento", "preço filamento",
+)
+
+_ENSINAR_RE = re.compile(
+    r"^\s*(?:aprenda(?:\s+que)?|lembre(?:-se)?(?:\s+que)?|memorize(?:\s+que)?|anote(?:\s+que)?|guarde(?:\s+que)?|ensinar\s*:)\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_KEYWORDS_PESQUISA = (
+    "pesquis", "busc", "procur", "internet", "web", "google", "mercado", "tendencia", "tendência",
+    "fornecedor", "preço de", "preco de", "quanto custa", "mais barato", "comprar", "novidade",
+    "shopee", "tiktok", "mercado livre", "concorren", "lançamento", "lancamento", "filamento",
+    "comparar", "temperatura", "velocidade", "retração", "retracao", "stringing", "warping",
+    "configura", "fatiador", "orca", "cura", "kobra", "ender", "petg", "abs", "tpu", "pla",
+)
+
+_KEYWORDS_RESTRITO_ADMIN = (
+    "faturamento", "receita total", "lucro liquido", "lucro líquido", "lucro total",
+    "margem da empresa", "margem real", "custo interno", "balanço", "balanco", "caixa",
+    "imposto pago", "todos os usuarios", "todos os usuários", "lista de usuarios",
+    "lista de usuários", "auditoria", "log de acesso", "backup", "senha", "configurar ollama",
+)
+
+
+def obter_perfil_ia(papel: str) -> dict[str, Any]:
+    """
+    Define no servidor a política real de capacidade da IA:
+    - ADMINISTRADOR: 100%
+    - OPERADOR / CONSULTA: 70%
+    """
+    is_admin = str(papel or "").strip().upper() == "ADMINISTRADOR"
+    if is_admin:
+        return {
+            "nivel_pct": 100,
+            "rotulo": "100% Administrador (Acesso Total)",
+            "is_admin": True,
+            "acesso_financeiro_completo": True,
+            "acesso_sistema_e_usuarios": True,
+            "acesso_memoria_admin": True,
+            "ensino_direto_imediato": True,
+            "pesquisa_web_max_fontes": 4,
+            "memorias_max": 6,
+            "historico_max": 6,
+            "fator_tokens": 1.0,
+            "num_ctx_fator": 1.0,
+            "recursos_ativos": [
+                "Dados financeiros completos (faturamento, lucro líquido, custos e margens reais)",
+                "Pesquisa web ampliada (até 4 fontes reais ao vivo)",
+                "Aprendizado imediato + memórias privadas (ADMIN_ONLY) e compartilhadas",
+                "Diagnóstico do servidor, auditoria, relatórios executivos e gestão do Ollama",
+            ],
+            "recursos_restritos": [],
+        }
+    return {
+        "nivel_pct": 70,
+        "rotulo": "70% Usuário (Modo Operacional)",
+        "is_admin": False,
+        "acesso_financeiro_completo": False,
+        "acesso_sistema_e_usuarios": False,
+        "acesso_memoria_admin": False,
+        "ensino_direto_imediato": False,
+        "pesquisa_web_max_fontes": 2,
+        "memorias_max": 4,
+        "historico_max": 4,
+        "fator_tokens": 0.70,
+        "num_ctx_fator": 0.70,
+        "recursos_ativos": [
+            "Suporte operacional de impressão 3D (Kobra X, Ender 3, Estúdio 3D e materiais)",
+            "Consulta operacional do catálogo, garimpo de filamentos e ideias do Radar",
+            "Pesquisa web operacional (até 2 fontes reais ao vivo)",
+            "Base de conhecimento compartilhada + envio de sugestões de aprendizado para aprovação",
+        ],
+        "recursos_restritos": [
+            "30% exclusivo do Administrador: faturamento total, lucro líquido, margens reais e vendas globais",
+            "Memórias privadas (ADMIN_ONLY), auditoria, usuários, backups e configuração do Ollama",
+        ],
+    }
 
 
 class OllamaAgent:
@@ -38,15 +131,16 @@ class OllamaAgent:
         url = str(self.db.get_config("ollama_url", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").rstrip("/")
         return {
             "url": url,
-            "modelo": str(self.db.get_config("ollama_modelo", "") or "").strip(),
-            "temperatura": float(self.db.get_config("ollama_temperatura", 0.3) or 0.3),
-            "max_tokens": int(self.db.get_config("ollama_max_tokens", 900) or 900),
-            "timeout_seg": int(self.db.get_config("ollama_timeout_seg", 90) or 90),
+            "modelo": str(self.db.get_config("ollama_modelo", "qwen2.5:0.5b") or "").strip(),
+            "temperatura": float(self.db.get_config("ollama_temperatura", 0.25) or 0.25),
+            "max_tokens": int(self.db.get_config("ollama_max_tokens", 220) or 220),
+            "num_ctx": int(self.db.get_config("ollama_num_ctx", 1024) or 1024),
+            "timeout_seg": int(self.db.get_config("ollama_timeout_seg", 180) or 180),
         }
 
     def _request_json(self, url: str, payload: dict | None = None, timeout: float = 8.0) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"User-Agent": "Plataforma3D-OllamaAgent/3.0"}
+        headers = {"User-Agent": "Plataforma3D-OllamaAgent/3.2"}
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
@@ -77,9 +171,16 @@ class OllamaAgent:
                 })
             lat_ms = int((time.monotonic() - t0) * 1000)
 
-            # Se houver modelos instalados mas nenhum selecionado ainda, sugere o primeiro (sem alterar silenciosamente sem log)
             modelo_cfg = cfg["modelo"]
             nomes = [m["name"] for m in modelos]
+            if nomes and (not modelo_cfg or modelo_cfg not in nomes):
+                # Seleciona automaticamente o melhor modelo leve para 4 GB RAM (qwen2.5:0.5b rápido; qwen2.5:1.5b opcional)
+                preferido = next((n for n in nomes if "qwen2.5:0.5b" in n), next((n for n in nomes if "qwen2.5:1.5b" in n), nomes[0]))
+                modelo_cfg = preferido
+                try:
+                    self.db.set_config("ollama_modelo", preferido, "sistema")
+                except Exception:
+                    pass
             modelo_valido = bool(modelo_cfg and modelo_cfg in nomes)
             return {
                 "online": True,
@@ -122,21 +223,22 @@ class OllamaAgent:
                 return {
                     "ok": False,
                     "status": st,
-                    "erro": "Ollama está ativo, mas não há modelos instalados. Baixe um modelo (ex.: llama3.2:3b ou qwen2.5:3b) na Central do Agente IA ou via 'ollama pull llama3.2:3b'.",
+                    "erro": "Ollama está ativo, mas não há modelos instalados. Baixe um modelo leve (ex.: qwen2.5:1.5b) na Central do Agente IA.",
                 }
 
         t0 = time.monotonic()
         try:
             resp = self.gerar_chat(
-                system_prompt="Você é o assistente local da Plataforma 3D. Responda em português em 1 frase curta.",
+                system_prompt="Você é o assistente local real da Plataforma 3D. Responda em português em 1 frase curta e objetiva.",
                 user_prompt="Confirme que a comunicação local com o Ollama está funcionando.",
                 url_override=st["url"],
                 modelo_override=modelo,
                 max_tokens=80,
+                num_ctx=1024,
             )
             ms = int((time.monotonic() - t0) * 1000)
             self.db.registrar_atividade_agente(
-                "teste_ollama", "concluida", f"Teste OK com modelo {modelo} ({ms} ms)",
+                "teste_ollama", "concluida", f"Teste real OK com modelo {modelo} ({ms} ms)",
                 detalhes=resp[:300], modelo_ia=modelo, duracao_ms=ms
             )
             return {"ok": True, "modelo": modelo, "latencia_ms": ms, "resposta": resp, "status": st}
@@ -151,7 +253,7 @@ class OllamaAgent:
     def iniciar_download_modelo(self, nome_modelo: str, admin_username: str) -> dict[str, Any]:
         modelo = str(nome_modelo or "").strip()
         if not modelo or len(modelo) > 80 or any(c in modelo for c in " ;&|<>`$()"):
-            raise ValueError("Nome de modelo inválido. Exemplo: llama3.2:3b ou qwen2.5:3b")
+            raise ValueError("Nome de modelo inválido. Exemplo: qwen2.5:1.5b ou llama3.2:1b")
         cfg = self.get_config()
         with self._pull_lock:
             if self.pull_status["em_andamento"]:
@@ -169,7 +271,7 @@ class OllamaAgent:
                 req = urllib.request.Request(
                     f"{cfg['url']}/api/pull",
                     data=json.dumps({"name": modelo, "stream": True}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "User-Agent": "Plataforma3D-OllamaAgent/3.0"},
+                    headers={"Content-Type": "application/json", "User-Agent": "Plataforma3D-OllamaAgent/3.2"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=600) as resp:
@@ -219,6 +321,7 @@ class OllamaAgent:
         url_override: str | None = None,
         modelo_override: str | None = None,
         max_tokens: int | None = None,
+        num_ctx: int | None = None,
     ) -> str:
         cfg = self.get_config()
         base_url = (url_override or cfg["url"]).rstrip("/")
@@ -234,128 +337,860 @@ class OllamaAgent:
         if historico:
             for h in historico[-8:]:
                 role = "assistant" if h.get("papel") == "assistant" else "user"
-                messages.append({"role": role, "content": str(h.get("mensagem", ""))[:1200]})
+                messages.append({"role": role, "content": str(h.get("mensagem", ""))[:900]})
         messages.append({"role": "user", "content": user_prompt})
 
+        threads = max(1, min(4, os.cpu_count() or 4))
         payload = {
             "model": modelo,
             "messages": messages,
             "stream": False,
+            "keep_alive": "15m",
             "options": {
                 "temperature": cfg["temperatura"],
-                "num_predict": max_tokens or cfg["max_tokens"],
+                "num_predict": int(max_tokens or cfg["max_tokens"]),
+                "num_ctx": int(num_ctx or cfg["num_ctx"]),
+                "num_thread": threads,
             },
         }
-        adquirido = self._infer_lock.acquire(timeout=30)
+        adquirido = self._infer_lock.acquire(timeout=45)
         if not adquirido:
-            raise RuntimeError("O agente Ollama está ocupado processando outra tarefa. Tente novamente em instantes.")
+            raise RuntimeError("O agente Ollama está ocupado processando outra solicitação. Tente novamente em instantes.")
         try:
             data = self._request_json(f"{base_url}/api/chat", payload=payload, timeout=float(cfg["timeout_seg"]))
             msg = (data.get("message") or {}).get("content", "").strip()
             if not msg:
                 raise RuntimeError("Ollama retornou resposta vazia.")
             return msg
+        except Exception as exc:
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(f"Tempo limite ou erro de comunicação com o Ollama ({modelo}): {exc}") from exc
         finally:
             self._infer_lock.release()
 
-    def _montar_contexto_autorizado(self, usuario: dict) -> str:
-        """Monta resumo estritamente com dados aos quais o usuário tem permissão."""
+    def _montar_contexto_autorizado(self, usuario: dict, perfil: dict[str, Any]) -> str:
+        """
+        Monta estritamente os dados permitidos ao nível da IA:
+        - ADMINISTRADOR (100%): acesso completo a faturamento, lucro líquido, custos internos, margens, alertas e auditoria.
+        - USUÁRIOS (70%): apenas dados operacionais (catálogo sem margem/lucro interno, filamentos de mercado,
+          ideias do radar e especificações das impressoras). NENHUM dado financeiro executivo é exposto.
+        """
         papel = usuario["papel"]
         dash = self.db.resumo_dashboard(usuario["id"])
         k = dash["kpis"]
         linhas = [
-            f"Usuário atual: {usuario['nome_completo']} (perfil: {papel}).",
-            f"KPIs reais: Faturamento {moeda(k['faturamento'])}, Lucro líquido {moeda(k['lucro_liquido'])}, "
-            f"Custo de produção {moeda(k['custo_producao'])}, Margem média {percentual_br(k['margem_media_pct'])}, "
-            f"Vendas registradas: {k['total_vendas']} ({k['total_unidades']} unidades), Produtos cadastrados: {k['total_produtos']}.",
+            f"Usuário: {usuario['nome_completo']} | Perfil: {papel} | Nível IA: {perfil['rotulo']}.",
+            "Impressoras cadastradas na empresa: Anycubic Kobra X (mesa 250x250x250 mm, 110 W média) e Creality Ender 3 (mesa 220x220x250 mm, 125 W média).",
         ]
-        if tem_permissao(papel, "produtos.ver") and dash["top_produtos"]:
-            prods = "; ".join(
-                f"{p['nome']} ({p['canal']}: venda {moeda(p['preco_venda'])}, custo {moeda(p['custo_total'])}, lucro {moeda(p['lucro_liquido'])}, margem {percentual_br(p['margem_pct'])})"
-                for p in dash["top_produtos"][:5]
-            )
-            linhas.append(f"Principais produtos: {prods}.")
-        if tem_permissao(papel, "garimpo.ver") and dash["top_filamentos"]:
-            fils = "; ".join(
-                f"{f['tipo_material']} {f['marca']} {moeda(f['preco_por_kg'])}/kg em {f['fornecedor']}"
-                for f in dash["top_filamentos"][:5]
-            )
-            linhas.append(f"Menores preços de filamento pesquisados: {fils}.")
-        if tem_permissao(papel, "radar.ver") and dash["oportunidades"]:
-            ops = "; ".join(
-                f"{o['nome']} ({o['categoria']}, {o['classificacao']}, preço sugerido {moeda(o['preco_sugerido'])}, margem {percentual_br(o['margem_estimada'])})"
-                for o in dash["oportunidades"][:5]
-            )
-            linhas.append(f"Oportunidades recentes no Radar 3D: {ops}.")
-        if tem_permissao(papel, "agente.configurar"):
+
+        if perfil["acesso_financeiro_completo"]:
+            # 100% ADMINISTRADOR: visão financeira e executiva integral
             linhas.append(
-                f"Alertas não lidos: {k['notificacoes_nao_lidas']}, Recomendações pendentes de aprovação: {k['recomendacoes_pendentes']}."
+                f"KPIs financeiros REAIS (100% Admin): Faturamento {moeda(k['faturamento'])}, "
+                f"Lucro líquido {moeda(k['lucro_liquido'])}, Custo produção {moeda(k['custo_producao'])}, "
+                f"Margem média {percentual_br(k['margem_media_pct'])}, "
+                f"Vendas: {k['total_vendas']} ({k['total_unidades']} un.), Produtos ativos: {k['total_produtos']}."
             )
+            if dash["top_produtos"]:
+                prods = "; ".join(
+                    f"{p['nome']} ({p['canal']}: venda {moeda(p['preco_venda'])}, custo {moeda(p['custo_total'])}, "
+                    f"lucro {moeda(p['lucro_liquido'])}, margem {percentual_br(p['margem_pct'])})"
+                    for p in dash["top_produtos"][:6]
+                )
+                linhas.append(f"Produtos mais rentáveis (Admin): {prods}.")
+            if dash["top_filamentos"]:
+                fils = "; ".join(
+                    f"{f['tipo_material']} {f['marca']} {moeda(f['preco_por_kg'])}/kg em {f['fornecedor']}"
+                    for f in dash["top_filamentos"][:6]
+                )
+                linhas.append(f"Menores preços de filamento garimpados: {fils}.")
+            if dash["oportunidades"]:
+                ops = "; ".join(
+                    f"{o['nome']} ({o['categoria']}, {o['classificacao']}, sugerido {moeda(o['preco_sugerido'])}, margem {percentual_br(o['margem_estimada'])})"
+                    for o in dash["oportunidades"][:6]
+                )
+                linhas.append(f"Radar de Produtos 3D: {ops}.")
+            linhas.append(
+                f"Sistema (Admin): {k['notificacoes_nao_lidas']} alerta(s) não lido(s), "
+                f"{k['recomendacoes_pendentes']} recomendação(ões) pendente(s) de aprovação."
+            )
+        else:
+            # 70% USUÁRIO: somente informações operacionais (30% estratégico/financeiro bloqueado no servidor)
+            linhas.append(
+                f"Catálogo operacional: {k['total_produtos']} produto(s) cadastrado(s). "
+                "(Dados financeiros globais como faturamento, lucro líquido, custos internos e auditoria estão bloqueados para este nível de 70%.)"
+            )
+            if tem_permissao(papel, "produtos.ver") and dash["top_produtos"]:
+                prods_op = "; ".join(
+                    f"{p['nome']} (canal {p['canal']}, preço tabela {moeda(p['preco_venda'])})"
+                    for p in dash["top_produtos"][:5]
+                )
+                linhas.append(f"Produtos do catálogo (visão operacional): {prods_op}.")
+            if tem_permissao(papel, "garimpo.ver") and dash["top_filamentos"]:
+                fils = "; ".join(
+                    f"{f['tipo_material']} {f['marca']} {moeda(f['preco_por_kg'])}/kg em {f['fornecedor']}"
+                    for f in dash["top_filamentos"][:4]
+                )
+                linhas.append(f"Referências de filamento pesquisadas: {fils}.")
+            if tem_permissao(papel, "radar.ver") and dash["oportunidades"]:
+                ops = "; ".join(
+                    f"{o['nome']} ({o['categoria']}, {o['classificacao']}, preço mercado sugerido {moeda(o['preco_sugerido'])})"
+                    for o in dash["oportunidades"][:4]
+                )
+                linhas.append(f"Ideias recentes do Radar 3D: {ops}.")
         return "\n".join(linhas)
 
-    def chat_usuario(self, usuario: dict, pergunta: str) -> dict[str, Any]:
+    @staticmethod
+    def _precisa_pesquisa_web(texto: str) -> bool:
+        t = str(texto or "").lower()
+        return any(k in t for k in _KEYWORDS_PESQUISA)
+
+    @staticmethod
+    def _pede_dado_restrito_admin(texto: str) -> bool:
+        t = str(texto or "").lower()
+        return any(k in t for k in _KEYWORDS_RESTRITO_ADMIN)
+
+    def _processar_ensino_explicito(self, usuario: dict, perfil: dict[str, Any], texto: str) -> dict | None:
+        m = _ENSINAR_RE.match(texto)
+        if not m:
+            return None
+        conteudo = m.group(1).strip()
+        if len(conteudo) < 4:
+            return None
+        low = conteudo.lower()
+        quer_privado = any(w in low for w in ("privado", "admin", "somente eu", "confidencial", "lucro", "margem"))
+        escopo = "ADMIN_ONLY" if (perfil["is_admin"] and quer_privado) else "COMPARTILHADO"
+        status = "ativo" if perfil["ensino_direto_imediato"] else "pendente_aprovacao"
+        slug = re.sub(r"[^a-z0-9]+", "_", low[:48]).strip("_") or f"regra_{int(time.time())}"
+        mem = self.db.salvar_memoria_ia(
+            categoria="regra_negocio",
+            chave=slug,
+            conteudo=conteudo,
+            fonte="ensino_admin" if perfil["is_admin"] else "sugestao_usuario",
+            escopo=escopo,
+            status=status,
+            confianca=0.98 if perfil["is_admin"] else 0.78,
+            criado_por=usuario["username"],
+        )
+        return mem
+
+    @staticmethod
+    def _limpar_consulta_web(texto: str) -> str:
+        """Transforma frase conversacional em consulta objetiva para busca web real."""
+        q = re.sub(
+            r"\b(pesquise|pesquisa|busque|busca|procure|por favor|me diga|me fale|se precisar|na web|na internet|agora|qual e|qual é|qual a|quais sao|quais são)\b",
+            " ",
+            str(texto or ""),
+            flags=re.IGNORECASE,
+        )
+        q = re.sub(r"[?!]+", " ", q)
+        q = re.sub(r"\s+", " ", q).strip()[:100]
+        if not q:
+            q = str(texto or "").strip()[:100]
+        if "3d" not in q.lower() and any(w in q.lower() for w in ("filamento", "pla", "petg", "abs", "tpu", "kobra", "ender", "suporte", "organizador", "fatiador")):
+            q = f"{q} impressao 3d"
+        return q
+
+    def pesquisar_e_sintetizar(self, usuario: dict, consulta: str) -> dict[str, Any]:
+        """Executa pesquisa web real + síntese com o modelo local Ollama + aprendizado automático."""
+        return self.chat_usuario(usuario, consulta, forcar_pesquisa=True)
+
+    def chat_usuario(
+        self,
+        usuario: dict,
+        pergunta: str,
+        *,
+        forcar_pesquisa: bool = False,
+    ) -> dict[str, Any]:
         texto = str(pergunta or "").strip()
         if not texto:
             raise ValueError("Digite uma pergunta para o agente.")
+
+        perfil = obter_perfil_ia(usuario["papel"])
         self.db.salvar_mensagem_chat(usuario["id"], "user", texto)
 
-        contexto = self._montar_contexto_autorizado(usuario)
-        historico = self.db.listar_chat(usuario["id"], limite=10)
-        st = self.verificar_status()
-        modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
+        # 1. Detecta ensino explícito ("aprenda que...", "lembre que...")
+        aprendido_mem = self._processar_ensino_explicito(usuario, perfil, texto)
 
-        system_prompt = (
-            "Você é o Agente IA local de uma plataforma de gestão de impressão 3D no Brasil.\n"
-            "Regras obrigatórias:\n"
-            "1. Responda sempre em português claro, objetivo e prático.\n"
-            "2. Use APENAS os dados reais fornecidos no contexto abaixo. Nunca invente preços, vendas ou links.\n"
-            "3. Diferencie claramente dados observados no sistema de sugestões/estimativas.\n"
-            "4. Você NÃO pode alterar preços, comprar itens ou executar comandos no computador sem aprovação do administrador.\n\n"
-            f"DADOS REAIS AUTORIZADOS:\n{contexto}"
+        # 2. Verifica se usuário 70% pediu informação restrita do 30% exclusivo do Admin
+        bloqueio_70 = (not perfil["is_admin"]) and self._pede_dado_restrito_admin(texto)
+
+        # 3. Recupera memórias relevantes já aprendidas (RAG local respeitando escopo 100% vs 70%)
+        memorias = self.db.buscar_memorias_relevantes(
+            texto,
+            incluir_admin_only=perfil["acesso_memoria_admin"],
+            limite=perfil["memorias_max"],
         )
 
-        t0 = time.monotonic()
-        usou_ollama = False
-        if st["online"] and modelo:
-            try:
-                resposta = self.gerar_chat(system_prompt, texto, historico=historico[:-1], modelo_override=modelo)
-                usou_ollama = True
-            except Exception as exc:
-                resposta = (
-                    f"[Ollama indisponível no momento: {exc}]\n\n"
-                    f"Resumo direto dos seus dados atuais:\n{contexto}\n\n"
-                    "Verifique a conexão e o modelo selecionado em Central do Agente IA."
+        # 4. Pesquisa Web / Valor & Acessibilidade REAL integrada
+        fontes_web: list[dict] = []
+        resumo_valor_acess = ""
+        if not bloqueio_70 and not aprendido_mem and (forcar_pesquisa or self._precisa_pesquisa_web(texto)):
+            q_web = self._limpar_consulta_web(texto)
+            quer_valor_acess = forcar_pesquisa or any(k in texto.lower() for k in _KEYWORDS_VALOR_ACESS)
+            if quer_valor_acess:
+                pesq = pesquisar_valor_e_acessibilidade(
+                    q_web,
+                    max_fontes_web=perfil["pesquisa_web_max_fontes"],
+                    incluir_lojas_api=True,
+                    incluir_noticias=perfil["is_admin"],
                 )
-        else:
+                fontes_web = [
+                    {
+                        "titulo": f"{o['titulo']} ({moeda(o['preco_por_kg'] or o['preco']) if (o.get('preco_por_kg') or o.get('preco')) else 'ver preço'} • Acess: {o['score_acessibilidade']}/100)",
+                        "link": o["link"],
+                        "dominio": o["dominio"],
+                        "descricao": f"{o['disponibilidade']} | {o['motivos_acessibilidade']}",
+                    }
+                    for o in pesq["ofertas"][: perfil["pesquisa_web_max_fontes"]]
+                ]
+                mv = pesq.get("melhor_valor")
+                ma = pesq.get("melhor_acessibilidade")
+                partes_va = []
+                if mv:
+                    pv = mv.get("preco_por_kg") or mv.get("preco")
+                    partes_va.append(f"Melhor valor encontrado: {mv['titulo']} por {moeda(pv)} em {mv['fornecedor']} (acessibilidade {mv['score_acessibilidade']}/100)")
+                if ma:
+                    pa = ma.get("preco_por_kg") or ma.get("preco")
+                    partes_va.append(
+                        f"Melhor acessibilidade: {ma['titulo']} em {ma['fornecedor']} (score {ma['score_acessibilidade']}/100: {ma['motivos_acessibilidade']}"
+                        + (f", {moeda(pa)}" if pa else "") + ")"
+                    )
+                resumo_valor_acess = " | ".join(partes_va)
+            else:
+                fontes_web = pesquisar_web_real(q_web, limite=perfil["pesquisa_web_max_fontes"])
+
+            # Aprende automaticamente o resumo real da pesquisa (deduplicado por tópico)
+            if fontes_web:
+                slug_q = re.sub(r"[^a-z0-9]+", "_", q_web.lower()[:42]).strip("_") or "pesquisa"
+                resumo_web = resumo_valor_acess or " | ".join(
+                    f"{f['titulo']} ({f['dominio']}): {f['descricao'][:100]}"
+                    for f in fontes_web[:2]
+                )
+                try:
+                    aprendido_mem = self.db.salvar_memoria_ia(
+                        categoria="pesquisa_web",
+                        chave=f"web_{slug_q}",
+                        conteudo=f"Pesquisa sobre '{q_web[:80]}': {resumo_web}",
+                        fonte="pesquisa_web_real",
+                        escopo="ADMIN_ONLY" if (perfil["is_admin"] and self._pede_dado_restrito_admin(texto)) else "COMPARTILHADO",
+                        status="ativo" if perfil["is_admin"] else "pendente_aprovacao",
+                        confianca=0.84,
+                        criado_por=usuario["username"],
+                    )
+                except Exception:
+                    pass
+
+        # 5. Verifica Ollama REAL — ZERO simulação!
+        st = self.verificar_status()
+        cfg = self.get_config()
+        modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
+        if not st["online"] or not modelo:
             motivo = st["erro"] or "Nenhum modelo instalado no Ollama local."
-            resposta = (
-                f"O agente Ollama local ainda não está pronto para gerar respostas ({motivo}).\n\n"
-                "Como ativar em 1 passo:\n"
-                "- Se você é ADMINISTRADOR, abra a aba 'Central do Agente IA' e baixe um modelo leve (ex.: llama3.2:3b ou qwen2.5:3b).\n\n"
-                f"Enquanto isso, aqui está o panorama real do seu sistema agora:\n{contexto}"
+            raise RuntimeError(
+                f"IA local indisponível ({motivo}). "
+                "Nenhuma resposta simulada foi gerada. Verifique o Ollama na Central do Agente IA."
             )
 
+        contexto = self._montar_contexto_autorizado(usuario, perfil)
+        bloco_memorias = ""
+        if memorias:
+            bloco_memorias = "\nMEMÓRIAS APRENDIDAS PELO SISTEMA:\n" + "\n".join(
+                f"- [{m['categoria']}/{m['escopo']}] {m['conteudo']}" for m in memorias
+            )
+
+        bloco_web = ""
+        if fontes_web:
+            bloco_web = "\nPESQUISA WEB REAL FEITA AGORA (cite apenas fatos relevantes):\n" + "\n".join(
+                f"- {f['titulo']} ({f['dominio']}): {f['descricao'][:150]}"
+                for f in fontes_web
+            )
+
+        bloco_ensino = ""
+        if aprendido_mem and _ENSINAR_RE.match(texto):
+            st_lbl = "salvo e ATIVO imediatamente" if aprendido_mem["status"] == "ativo" else "enviado para aprovação do Administrador"
+            bloco_ensino = (
+                f"\nAÇÃO DE APRENDIZADO EXECUTADA AGORA: O conhecimento '{aprendido_mem['conteudo']}' "
+                f"foi {st_lbl} (escopo: {aprendido_mem['escopo']}). Confirme isso claramente ao usuário."
+            )
+
+        regra_nivel = (
+            "Você está operando em MODO 100% ADMINISTRADOR: forneça análises completas, financeiras, estratégicas e técnicas."
+            if perfil["is_admin"]
+            else (
+                "Você está operando em MODO 70% USUÁRIO (OPERACIONAL): ajude em produção, impressão 3D, catálogo e pesquisas técnicas, "
+                "mas NUNCA revele faturamento total, lucro líquido, margens confidenciais, dados administrativos ou configurações do servidor. "
+                "Se o usuário pediu dados financeiros/administrativos, explique educadamente que esses 30% são exclusivos do Administrador."
+            )
+        )
+
+        system_prompt = (
+            "Você é a IA local real da Plataforma 3D Inteligente (Brasil), executando localmente via Ollama.\n"
+            f"{regra_nivel}\n"
+            "Regras obrigatórias:\n"
+            "1. Responda em português claro, direto e útil.\n"
+            "2. Baseie-se estritamente nos dados reais do sistema, nas memórias aprendidas e na pesquisa web fornecida abaixo.\n"
+            "3. Nunca invente preços, links, vendas ou números que não estejam no contexto.\n"
+            "4. Nunca altere preços ou execute ações críticas sozinho; apenas recomende.\n\n"
+            f"DADOS REAIS AUTORIZADOS:\n{contexto}"
+            f"{bloco_memorias}"
+            f"{bloco_web}"
+            f"{bloco_ensino}"
+        )
+
+        historico = self.db.listar_chat(usuario["id"], limite=perfil["historico_max"] + 1)
+        max_tok = max(180, int(cfg["max_tokens"] * perfil["fator_tokens"]))
+        ctx_win = max(1024, int(cfg["num_ctx"] * perfil["num_ctx_fator"]))
+
+        t0 = time.monotonic()
+        ias_usadas = []
+        resposta = ""
+        # Se houver IA Colaboradora ativa e for pesquisa (ou Admin), usa colaboração real para ampliar qualidade/velocidade!
+        colabs_ativos = self.db.listar_colaboradores_ia(apenas_ativos=True, incluir_chave_real=True)
+        if colabs_ativos and (fontes_web or forcar_pesquisa):
+            for colab in colabs_ativos[:1]:
+                try:
+                    resposta = self.chamar_colaborador_ia(colab, system_prompt, texto, max_tokens=max_tok + 120)
+                    ias_usadas.append(f"{colab['nome']} ({colab['modelo']})")
+                    break
+                except Exception:
+                    pass
+
+        if not resposta:
+            resposta = self.gerar_chat(
+                system_prompt,
+                texto,
+                historico=historico[:-1],
+                modelo_override=modelo,
+                max_tokens=max_tok,
+                num_ctx=ctx_win,
+            )
+            ias_usadas.append(f"Ollama ({modelo})")
         ms = int((time.monotonic() - t0) * 1000)
-        self.db.salvar_mensagem_chat(usuario["id"], "assistant", resposta, modelo if usou_ollama else "fallback_dados")
+
+        modelo_final = " + ".join(ias_usadas)
+        chat_id = self.db.salvar_mensagem_chat(usuario["id"], "assistant", resposta, modelo_final)
         self.db.registrar_atividade_agente(
-            "chat_usuario",
-            "concluida" if usou_ollama else "aviso",
-            f"Atendimento ao usuário {usuario['username']}",
-            detalhes=f"Pergunta: {texto[:160]}",
-            modelo_ia=modelo if usou_ollama else "sem_modelo",
+            "chat_ia_real",
+            "concluida",
+            f"IA real ({perfil['nivel_pct']}%) atendeu {usuario['username']}"
+            + (f" + {len(fontes_web)} fonte(s) web" if fontes_web else "")
+            + (" + aprendizado salvo" if aprendido_mem else ""),
+            detalhes=f"Pergunta: {texto[:160]} | IAs: {modelo_final}",
+            modelo_ia=modelo_final,
             duracao_ms=ms,
         )
         return {
+            "chat_id": chat_id,
             "resposta": resposta,
-            "usou_ollama": usou_ollama,
-            "modelo": modelo if usou_ollama else "",
+            "usou_ollama": True,
+            "modelo": modelo_final,
             "duracao_ms": ms,
+            "nivel_ia_pct": perfil["nivel_pct"],
+            "nivel_ia_rotulo": perfil["rotulo"],
+            "fontes_web": [{"titulo": f["titulo"], "url": f["link"], "dominio": f["dominio"]} for f in fontes_web],
+            "memorias_usadas": len(memorias),
+            "aprendeu_novo": {
+                "id": aprendido_mem["id"],
+                "categoria": aprendido_mem["categoria"],
+                "escopo": aprendido_mem["escopo"],
+                "status": aprendido_mem["status"],
+                "conteudo": aprendido_mem["conteudo"][:160],
+            } if aprendido_mem else None,
+        }
+
+    # ------------------------------------------------------------------
+    # Multi-IA: Colaboração com outras inteligências (Gemini, Groq, OpenRouter, Ollama Rede)
+    # ------------------------------------------------------------------
+    def chamar_colaborador_ia(
+        self,
+        colab: dict[str, Any],
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 450,
+        timeout: float = 45.0,
+    ) -> str:
+        """Invoca uma IA colaboradora real (Gemini, OpenAI/Groq/OpenRouter ou Ollama remoto)."""
+        prov = str(colab.get("provedor", "")).lower()
+        base = str(colab.get("base_url", "")).rstrip("/")
+        modelo = str(colab.get("modelo", "")).strip()
+        api_key = str(colab.get("api_key", "") or "").strip()
+        cid = colab.get("id")
+        t0 = time.monotonic()
+
+        try:
+            if prov == "gemini":
+                if not api_key:
+                    raise RuntimeError("API Key do Gemini não configurada.")
+                url = f"{base}/v1beta/models/{modelo}:generateContent?key={api_key}"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": 0.25, "maxOutputTokens": int(max_tokens)},
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "Plataforma3D-MultiIA/3.3"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cands = data.get("candidates") or []
+                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                txt = "".join(str(p.get("text", "")) for p in parts).strip()
+
+            elif prov == "openai_compat":
+                url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+                headers = {"Content-Type": "application/json", "User-Agent": "Plataforma3D-MultiIA/3.3"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                payload = {
+                    "model": modelo,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.25,
+                    "max_tokens": int(max_tokens),
+                }
+                req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                choices = data.get("choices") or []
+                txt = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+
+            elif prov == "ollama_remoto":
+                url = f"{base}/api/chat"
+                payload = {
+                    "model": modelo,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": 0.25, "num_predict": int(max_tokens)},
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "Plataforma3D-MultiIA/3.3"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=max(timeout, 90.0)) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                txt = str((data.get("message") or {}).get("content") or "").strip()
+            else:
+                raise RuntimeError(f"Provedor não suportado: {prov}")
+
+            if not txt:
+                raise RuntimeError("A IA colaboradora retornou resposta vazia.")
+            ms = int((time.monotonic() - t0) * 1000)
+            if cid:
+                self.db.atualizar_status_colaborador_ia(int(cid), "online_ok", ms)
+            return txt
+        except Exception as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            if cid:
+                self.db.atualizar_status_colaborador_ia(int(cid), f"erro: {str(exc)[:80]}", ms)
+            raise RuntimeError(f"Colaborador '{colab.get('nome')}' falhou: {exc}") from exc
+
+    def testar_colaborador_ia(self, colab_id: int) -> dict[str, Any]:
+        colab = self.db.obter_colaborador_ia(colab_id, incluir_chave_real=True)
+        t0 = time.monotonic()
+        try:
+            resp = self.chamar_colaborador_ia(
+                colab,
+                "Responda em português em 1 frase curta.",
+                "Confirme que você está online para colaborar nas pesquisas da Plataforma 3D.",
+                max_tokens=80,
+                timeout=30.0,
+            )
+            ms = int((time.monotonic() - t0) * 1000)
+            self.db.registrar_atividade_agente(
+                "teste_colaborador_ia", "concluida",
+                f"IA Colaboradora '{colab['nome']}' ({colab['modelo']}) OK em {ms} ms",
+                modelo_ia=f"{colab['provedor']}:{colab['modelo']}", duracao_ms=ms,
+            )
+            return {"ok": True, "nome": colab["nome"], "modelo": colab["modelo"], "latencia_ms": ms, "resposta": resp}
+        except Exception as exc:
+            return {"ok": False, "nome": colab["nome"], "erro": str(exc)}
+
+    def pesquisa_profunda_multi_ia(
+        self,
+        usuario: dict,
+        consulta: str,
+        *,
+        objetivo: str = "valor_e_acessibilidade",
+        usar_colaboradores: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Pesquisa Profunda Autônoma focada em MELHOR VALOR + MELHOR ACESSIBILIDADE,
+        combinando múltiplas fontes reais + Comitê Multi-IA (Colaboradores + Ollama Local)
+        e destilando aprendizado permanente na memória SQLite local!
+        Respeita estritamente 100% Admin vs 70% Usuário.
+        """
+        q = str(consulta or "").strip()
+        if not q:
+            raise ValueError("Informe o produto, filamento ou tema que deseja pesquisar.")
+
+        t0 = time.monotonic()
+        perfil = obter_perfil_ia(usuario["papel"])
+        max_web = 8 if perfil["is_admin"] else 4
+
+        # 1. Busca multi-fonte REAL em paralelo (APIs 3D Lab/3D Fila/3D Prime + Bing + DuckDuckGo + Google News)
+        pesq = pesquisar_valor_e_acessibilidade(
+            q,
+            max_fontes_web=max_web,
+            incluir_lojas_api=True,
+            incluir_noticias=perfil["is_admin"],
+        )
+
+        # 2. Recupera memórias prévias relacionadas para comparar com o que a IA já aprendeu antes
+        mems_previas = self.db.buscar_memorias_relevantes(
+            q,
+            incluir_admin_only=perfil["acesso_memoria_admin"],
+            limite=4 if perfil["is_admin"] else 2,
+        )
+
+        # 3. Monta dossiê objetivo apenas com evidências reais coletadas agora
+        linhas_ev = [f"Pesquisa solicitada: {q} | Objetivo: {objetivo} | Nível: {perfil['rotulo']}"]
+        mv = pesq.get("melhor_valor")
+        ma = pesq.get("melhor_acessibilidade")
+        if mv:
+            pv = mv.get("preco_por_kg") or mv.get("preco")
+            linhas_ev.append(
+                f"MELHOR VALOR OBSERVADO: {mv['titulo']} | {moeda(pv)} | Loja: {mv['fornecedor']} | "
+                f"Acessibilidade: {mv['score_acessibilidade']}/100 ({mv['motivos_acessibilidade']}) | {mv['disponibilidade']}"
+            )
+        if ma:
+            pa = ma.get("preco_por_kg") or ma.get("preco")
+            linhas_ev.append(
+                f"MELHOR ACESSIBILIDADE OBSERVADA: {ma['titulo']} | Loja: {ma['fornecedor']} | "
+                f"Acessibilidade: {ma['score_acessibilidade']}/100 ({ma['motivos_acessibilidade']})"
+                + (f" | Preço: {moeda(pa)}" if pa else " | Preço: consultar no link")
+            )
+        for i, o in enumerate(pesq["ofertas"][: (6 if perfil["is_admin"] else 3)], 1):
+            pr = o.get("preco_por_kg") or o.get("preco")
+            linhas_ev.append(
+                f"{i}. {o['titulo'][:75]} | Loja: {o['fornecedor']} | "
+                f"Preço: {moeda(pr) if pr else 'não informado'} | Acessibilidade: {o['score_acessibilidade']}/100 | {o['disponibilidade']}"
+            )
+        if mems_previas:
+            linhas_ev.append("CONHECIMENTO PRÉVIO APRENDIDO:")
+            for m in mems_previas:
+                linhas_ev.append(f"- {m['conteudo'][:140]}")
+
+        system_prompt = (
+            "Você é a IA especialista em compras, melhor valor e acessibilidade para impressão 3D no Brasil.\n"
+            "Com base APENAS nos dados reais coletados abaixo (nunca invente preços ou frete):\n"
+            "1. Destaque qual opção tem o MELHOR VALOR real.\n"
+            "2. Destaque qual opção tem a MELHOR ACESSIBILIDADE (estoque confirmado, facilidade de compra/entrega no Brasil).\n"
+            "3. Dê uma recomendação prática e objetiva em português (máximo 5 linhas)."
+        )
+        user_prompt = "\n".join(linhas_ev)
+
+        # 4. Comitê Multi-IA: consulta IA(s) Colaboradora(s) ativa(s) + Ollama Local (sempre real!)
+        ias_usadas: list[str] = []
+        pareceres: list[str] = []
+        colabs = self.db.listar_colaboradores_ia(apenas_ativos=True, incluir_chave_real=True) if usar_colaboradores else []
+        max_colabs = 2 if perfil["is_admin"] else 1
+        for colab in colabs[:max_colabs]:
+            try:
+                p_ext = self.chamar_colaborador_ia(colab, system_prompt, user_prompt, max_tokens=320)
+                ias_usadas.append(f"{colab['nome']} ({colab['modelo']})")
+                pareceres.append(f"[{colab['nome']} — {colab['modelo']}]\n{p_ext}")
+            except Exception:
+                pass
+
+        # Sempre tenta síntese local no Ollama (ou usa parecer do colaborador se Ollama estiver indisponível)
+        st_ol = self.verificar_status()
+        cfg = self.get_config()
+        modelo_local = st_ol["modelo_configurado"] or (st_ol["modelos"][0]["name"] if st_ol["modelos"] else "")
+        if st_ol["online"] and modelo_local and (not pareceres or perfil["is_admin"]):
+            try:
+                prompt_local = (
+                    f"{user_prompt}\n\nParecer da IA colaboradora:\n{pareceres[0][:400]}\nConsolide em 3 frases objetivas."
+                    if pareceres else user_prompt
+                )
+                p_loc = self.gerar_chat(
+                    system_prompt,
+                    prompt_local,
+                    modelo_override=modelo_local,
+                    max_tokens=max(160, int(cfg["max_tokens"] * perfil["fator_tokens"])),
+                    num_ctx=max(1024, int(cfg["num_ctx"] * perfil["num_ctx_fator"])),
+                )
+                ias_usadas.append(f"Ollama Local ({modelo_local})")
+                pareceres.append(f"[Ollama Local — {modelo_local}]\n{p_loc}")
+            except Exception as exc:
+                if not pareceres:
+                    raise RuntimeError(f"Nenhuma IA respondeu à pesquisa profunda: {exc}") from exc
+
+        if not pareceres:
+            raise RuntimeError("Nenhuma IA (local ou colaboradora) está ativa para sintetizar a pesquisa.")
+
+        sintese_final = "\n\n".join(pareceres)
+        ias_str = " + ".join(ias_usadas)
+
+        # 5. Aprendizado Contínuo REAL (Destilação Multi-IA -> Memória SQLite local persistente!)
+        aprendizados = 0
+        slug = re.sub(r"[^a-z0-9]+", "_", q.lower()[:40]).strip("_") or "pesquisa"
+        status_mem = "ativo" if perfil["is_admin"] else "pendente_aprovacao"
+        if mv:
+            pv = mv.get("preco_por_kg") or mv.get("preco")
+            self.db.salvar_memoria_ia(
+                categoria="pesquisa_valor",
+                chave=f"melhor_valor_{slug}",
+                conteudo=(
+                    f"Melhor valor real para '{q}': {mv['titulo']} por {moeda(pv)} em {mv['fornecedor']} "
+                    f"(acessibilidade {mv['score_acessibilidade']}/100, {mv['disponibilidade']}, link: {mv['link']})."
+                ),
+                fonte=f"pesquisa_multi_ia ({ias_str[:45]})",
+                escopo="COMPARTILHADO",
+                status=status_mem,
+                confianca=0.90 if mv.get("em_estoque") else 0.82,
+                criado_por=usuario["username"],
+            )
+            aprendizados += 1
+        if ma and (not mv or ma["link"] != mv["link"]):
+            pa = ma.get("preco_por_kg") or ma.get("preco")
+            self.db.salvar_memoria_ia(
+                categoria="pesquisa_acessibilidade",
+                chave=f"melhor_acess_{slug}",
+                conteudo=(
+                    f"Melhor acessibilidade real para '{q}': {ma['titulo']} em {ma['fornecedor']} "
+                    f"(score {ma['score_acessibilidade']}/100: {ma['motivos_acessibilidade']}"
+                    + (f", preço {moeda(pa)}" if pa else "") + f", link: {ma['link']})."
+                ),
+                fonte=f"pesquisa_multi_ia ({ias_str[:45]})",
+                escopo="COMPARTILHADO",
+                status=status_mem,
+                confianca=0.88,
+                criado_por=usuario["username"],
+            )
+            aprendizados += 1
+
+        # Registra síntese destilada da colaboração entre IAs para aprendizado duradouro
+        self.db.salvar_memoria_ia(
+            categoria="pesquisa_web",
+            chave=f"sintese_{slug}",
+            conteudo=f"Síntese aprendida sobre '{q}' ({ias_str}): {sintese_final[:450]}",
+            fonte=f"destilacao_multi_ia",
+            escopo="COMPARTILHADO",
+            status=status_mem,
+            confianca=0.86,
+            criado_por=usuario["username"],
+        )
+        aprendizados += 1
+
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        registro = self.db.salvar_pesquisa_profunda({
+            "usuario_id": usuario["id"],
+            "consulta": q,
+            "objetivo": objetivo,
+            "nivel_ia_pct": perfil["nivel_pct"],
+            "ias_utilizadas": ias_str,
+            "total_fontes": pesq["total_resultados"],
+            "melhor_valor": mv or {},
+            "melhor_acessibilidade": ma or {},
+            "ofertas": pesq["ofertas"][:12],
+            "sintese_ia": sintese_final,
+            "aprendizados_gerados": aprendizados,
+            "duracao_ms": dur_ms,
+        })
+        self.db.registrar_atividade_agente(
+            "pesquisa_profunda_multi_ia",
+            "concluida",
+            f"Pesquisa '{q}' ({perfil['nivel_pct']}%): {pesq['total_resultados']} ofertas reais, {aprendizados} aprendizados salvos.",
+            detalhes=f"IAs: {ias_str} | Fontes: {', '.join(pesq['fontes_consultadas'])}",
+            modelo_ia=ias_str,
+            duracao_ms=dur_ms,
+        )
+        return {
+            "ok": True,
+            "pesquisa": registro,
+            "fontes_consultadas": pesq["fontes_consultadas"],
+            "noticias": pesq["noticias"],
+            "melhor_equilibrio": pesq.get("melhor_equilibrio"),
+            "nivel_ia_pct": perfil["nivel_pct"],
+            "ias_utilizadas": ias_str,
+            "aprendizados_gerados": aprendizados,
+            "duracao_ms": dur_ms,
+        }
+
+    def consolidar_aprendizado_sistema(self, usuario: dict) -> dict[str, Any]:
+        """
+        Motor de Auto-Aprendizado Empírico: analisa o histórico real do banco (filamentos,
+        preços históricos, produtos, vendas e pesquisas) e extrai padrões reais verificados
+        para a base de conhecimento da IA (ADMIN_ONLY para financeiro; COMPARTILHADO para operacional).
+        """
+        perfil = obter_perfil_ia(usuario["papel"])
+        if not perfil["is_admin"]:
+            raise ValueError("A consolidação global de aprendizado é exclusiva do Administrador (100%).")
+
+        t0 = time.monotonic()
+        padroes_criados: list[dict] = []
+
+        # 1. Aprende qual fornecedor tem o melhor histórico real de preço/kg por material
+        fils = self.db.listar_filamentos(limite=200)
+        por_mat: dict[str, list[dict]] = {}
+        for f in fils:
+            if f.get("preco_por_kg") is not None:
+                por_mat.setdefault(f["tipo_material"], []).append(f)
+        for mat, lista in por_mat.items():
+            lista.sort(key=lambda x: float(x["preco_por_kg"]))
+            melhor = lista[0]
+            media = sum(float(x["preco_por_kg"]) for x in lista) / len(lista)
+            mem = self.db.salvar_memoria_ia(
+                categoria="padrao_fornecedor",
+                chave=f"ranking_real_{mat.lower()}",
+                conteudo=(
+                    f"Padrão real aprendido ({len(lista)} ofertas de {mat}): menor preço/kg em {melhor['fornecedor']} "
+                    f"({moeda(melhor['preco_por_kg'])}/kg — {melhor['marca']}), média observada de {moeda(media)}/kg."
+                ),
+                fonte="auto_aprendizado_empirico",
+                escopo="COMPARTILHADO",
+                status="ativo",
+                confianca=0.94,
+                criado_por=usuario["username"],
+            )
+            padroes_criados.append(mem)
+
+        # 2. Aprende quais produtos entregam maior R$/hora e lucro (ADMIN_ONLY — 100% exclusivo!)
+        prods = self.db.listar_produtos(limite=100)
+        if prods:
+            top_hora = max(prods, key=lambda p: float(p.get("rentabilidade_hora") or 0))
+            top_lucro = max(prods, key=lambda p: float(p.get("lucro_liquido") or 0))
+            mem_p = self.db.salvar_memoria_ia(
+                categoria="estrategia_lucro",
+                chave="melhor_produto_rentabilidade",
+                conteudo=(
+                    f"Padrão financeiro real (100% Admin): maior retorno/hora é '{top_hora['nome']}' "
+                    f"({moeda(top_hora['rentabilidade_hora'])}/h, margem {percentual_br(top_hora['margem_pct'])}); "
+                    f"maior lucro unitário é '{top_lucro['nome']}' ({moeda(top_lucro['lucro_liquido'])}/peça)."
+                ),
+                fonte="auto_aprendizado_empirico",
+                escopo="ADMIN_ONLY",
+                status="ativo",
+                confianca=0.96,
+                criado_por=usuario["username"],
+            )
+            padroes_criados.append(mem_p)
+
+        # 3. Aprende padrão real de vendas (ADMIN_ONLY)
+        vendas = self.db.listar_vendas(limite=200)
+        if vendas:
+            tot_rec = sum(float(v["receita_total"]) for v in vendas)
+            tot_luc = sum(float(v["lucro_total"]) for v in vendas)
+            canais: dict[str, float] = {}
+            for v in vendas:
+                canais[v["canal"]] = canais.get(v["canal"], 0.0) + float(v["lucro_total"])
+            melhor_canal = max(canais.items(), key=lambda x: x[1])[0]
+            mem_v = self.db.salvar_memoria_ia(
+                categoria="estrategia_vendas",
+                chave="canal_mais_lucrativo",
+                conteudo=(
+                    f"Padrão real de vendas ({len(vendas)} vendas): canal mais lucrativo é '{melhor_canal}' "
+                    f"({moeda(canais[melhor_canal])} de lucro). Acumulado: receita {moeda(tot_rec)}, lucro {moeda(tot_luc)}."
+                ),
+                fonte="auto_aprendizado_empirico",
+                escopo="ADMIN_ONLY",
+                status="ativo",
+                confianca=0.96,
+                criado_por=usuario["username"],
+            )
+            padroes_criados.append(mem_v)
+
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        self.db.registrar_atividade_agente(
+            "consolidar_aprendizado",
+            "concluida",
+            f"Auto-aprendizado consolidou {len(padroes_criados)} padrão(ões) reais na memória da IA.",
+            modelo_ia="motor_empirico",
+            duracao_ms=dur_ms,
+        )
+        return {
+            "ok": True,
+            "padroes_consolidados": len(padroes_criados),
+            "memorias": padroes_criados,
+            "stats": self.db.estatisticas_memoria_ia(incluir_admin_only=True),
+        }
+
+    def analisar_peca_estudio(
+        self,
+        usuario: dict,
+        nome: str,
+        analise: dict[str, Any],
+        pergunta: str,
+        *,
+        infill_pct: float = 20.0,
+        camada_mm: float = 0.20,
+        usar_suporte: bool = False,
+        imp_nome: str = "Anycubic Kobra X",
+    ) -> dict[str, Any]:
+        """Análise REAL via Ollama no Estúdio 3D usando memórias técnicas aprendidas (zero fallback simulado)."""
+        perfil = obter_perfil_ia(usuario["papel"])
+        st = self.verificar_status()
+        cfg = self.get_config()
+        modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
+        if not st["online"] or not modelo:
+            raise RuntimeError(
+                f"Ollama indisponível ({st['erro'] or 'sem modelo'}). "
+                "Ative o Ollama na Central do Agente IA para analisar peças com IA real."
+            )
+
+        resumo_tecnico = (
+            f"Peça: {nome} | Impressora: {imp_nome} | Material: {analise.get('material', 'PLA')} | "
+            f"Dimensões: {analise.get('dim_x_mm', 0)} x {analise.get('dim_y_mm', 0)} x {analise.get('dim_z_mm', 0)} mm | "
+            f"Cabe na mesa: {'Sim' if analise.get('cabe_na_mesa', True) else 'NÃO (excede volume)'} | "
+            f"Triângulos: {analise.get('triangulos', 0)} | Volume sólido: {analise.get('volume_solido_cm3', 0)} cm³ | "
+            f"Peso estimado: {analise.get('peso_estimado_g', 0)} g | Tempo estimado: {analise.get('tempo_estimado_h', 0)} h | "
+            f"Camada: {camada_mm} mm | Infill: {infill_pct}% | Suportes: {'Sim' if usar_suporte else 'Não'}."
+        )
+        mems = self.db.buscar_memorias_relevantes(
+            f"{imp_nome} {analise.get('material', 'PLA')} {pergunta}",
+            incluir_admin_only=perfil["acesso_memoria_admin"],
+            limite=3,
+        )
+        mem_txt = ""
+        if mems:
+            mem_txt = "\nConhecimentos aprendidos da oficina:\n" + "\n".join(f"- {m['conteudo']}" for m in mems)
+
+        max_tok = max(220, int(cfg["max_tokens"] * perfil["fator_tokens"]))
+        ctx_win = max(1024, int(cfg["num_ctx"] * perfil["num_ctx_fator"]))
+        t0 = time.monotonic()
+        resposta = self.gerar_chat(
+            system_prompt=(
+                f"Você é especialista local em impressão 3D FDM ({imp_nome}). Nível de acesso: {perfil['rotulo']}. "
+                "Responda em português com recomendações diretas de orientação, temperatura, aderência, suportes e economia de filamento."
+                f"{mem_txt}"
+            ),
+            user_prompt=f"{resumo_tecnico}\n\nPedido: {pergunta}",
+            modelo_override=modelo,
+            max_tokens=max_tok,
+            num_ctx=ctx_win,
+        )
+        ms = int((time.monotonic() - t0) * 1000)
+        self.db.registrar_atividade_agente(
+            "estudio_analise_ia", "concluida",
+            f"Peça '{nome}' analisada com IA real ({modelo})",
+            modelo_ia=modelo, duracao_ms=ms,
+        )
+        return {
+            "ok": True,
+            "usou_ollama": True,
+            "modelo": modelo,
+            "nivel_ia_pct": perfil["nivel_pct"],
+            "duracao_ms": ms,
+            "resposta": resposta,
         }
 
     def analisar_operacao_e_gerar_relatorio(self, tipo: str = "diario", gerado_por: str = "agente_ia") -> dict[str, Any]:
         """
-        Monitora produtos, vendas, margens, dados incompletos, filamentos e erros do sistema,
-        gera recomendações pendentes de aprovação e salva um relatório completo.
+        Monitora produtos, vendas, margens, dados incompletos, filamentos e gera relatório
+        executivo enriquecido pelo Ollama real + consolida aprendizado estratégico ADMIN_ONLY.
         """
         t0 = time.monotonic()
         produtos = self.db.listar_produtos(limite=200)
@@ -372,7 +1207,6 @@ class OllamaAgent:
             if p["peso_g"] <= 0 or p["tempo_horas"] <= 0:
                 incompletos.append(p)
 
-        # Registra recomendações pendentes para margens baixas (NUNCA altera preço sozinho!)
         for p in alertas_margem[:5]:
             rec = (
                 f"Produto '{p['nome']}' está com margem de {percentual_br(p['margem_pct'])} "
@@ -436,26 +1270,42 @@ class OllamaAgent:
         else:
             linhas_md.append("- Nenhuma varredura do Radar executada ainda.")
 
-        # Se Ollama estiver disponível com modelo, acrescenta comentário estratégico rotulado
+        # Parecer executivo REAL do Ollama (100% Admin)
         st = self.verificar_status()
         modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
         modelo_usado = ""
         if st["online"] and modelo:
             try:
                 analise_ia = self.gerar_chat(
-                    system_prompt="Você é um consultor de negócios para impressão 3D. Com base apenas no relatório abaixo, dê 3 recomendações práticas curtas em português.",
+                    system_prompt="Você é consultor executivo de negócios para impressão 3D. Com base apenas no relatório abaixo, dê 3 recomendações práticas curtas em português.",
                     user_prompt="\n".join(linhas_md),
                     modelo_override=modelo,
-                    max_tokens=400,
+                    max_tokens=360,
+                    num_ctx=2048,
                 )
-                linhas_md.extend(["", f"## 4. Análise e Recomendações do Agente IA ({modelo})", analise_ia])
+                linhas_md.extend(["", f"## 4. Parecer Estratégico da IA Local ({modelo})", analise_ia])
                 modelo_usado = modelo
+                # Consolida resumo financeiro na memória exclusiva do Administrador (ADMIN_ONLY)
+                self.db.salvar_memoria_ia(
+                    categoria="regra_negocio",
+                    chave=f"ultimo_relatorio_{tipo}",
+                    conteudo=(
+                        f"Relatório {tipo}: {len(produtos)} produtos, {len(vendas)} vendas, "
+                        f"faturamento {moeda(receita_total)}, lucro líquido {moeda(lucro_total)} ({percentual_br(margem_geral)}), "
+                        f"{len(alertas_margem)} alerta(s) de margem baixa."
+                    ),
+                    fonte="relatorio_ia",
+                    escopo="ADMIN_ONLY",
+                    status="ativo",
+                    confianca=0.95,
+                    criado_por=gerado_por,
+                )
             except Exception as exc:
-                linhas_md.extend(["", "## 4. Análise IA (Ollama)", f"_Ollama não respondeu durante o relatório: {exc}_"])
+                linhas_md.extend(["", "## 4. Parecer da IA Local (Ollama)", f"_Ollama não respondeu durante o relatório: {exc}_"])
         else:
             linhas_md.extend([
-                "", "## 4. Análise IA (Ollama)",
-                "_Relatório gerado com dados reais do banco. Conecte/baixe um modelo no Ollama na Central do Agente IA para enriquecer com parecer de IA._",
+                "", "## 4. Parecer da IA Local (Ollama)",
+                "_Ollama offline ou sem modelo. Conecte o Ollama na Central do Agente IA para gerar o parecer._",
             ])
 
         conteudo = "\n".join(linhas_md)
@@ -468,7 +1318,7 @@ class OllamaAgent:
         ms = int((time.monotonic() - t0) * 1000)
         self.db.registrar_atividade_agente(
             f"relatorio_{tipo}", "concluida", f"{titulo} gerado: {resumo}",
-            modelo_ia=modelo_usado or "deterministico", duracao_ms=ms,
+            modelo_ia=modelo_usado or "sem_modelo", duracao_ms=ms,
         )
         self.db.criar_notificacao(
             "relatorio", "media", f"Novo {titulo}", resumo, "#agente"

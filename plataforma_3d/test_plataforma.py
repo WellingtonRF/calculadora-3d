@@ -47,7 +47,7 @@ class TestClient:
             data = json.dumps(body).encode("utf-8")
         r = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(r, timeout=25) as resp:
+            with urllib.request.urlopen(r, timeout=210) as resp:
                 sc = resp.headers.get("Set-Cookie")
                 if sc:
                     self.cookie = sc.split(";", 1)[0]
@@ -202,14 +202,83 @@ def run_all_tests() -> None:
                 assert "evid" in op["tipo_evidencia"].lower() or "observada" in op["tipo_evidencia"].lower()
             print(f"[OK 7/10] Radar REAL: {res_r['salvas']} categorias analisadas com links reais e rentabilidade calculada")
 
-            # 8. Ollama status + Chat + Relatório + Aprovação de Recomendação
+            # 8. Ollama REAL + 100% Admin vs 70% Usuário + Pesquisa Web + Aprendizado Contínuo
+            st_me_adm, me_adm = admin.req("GET", "/api/auth/me")
+            st_me_cs, me_cs = cli_cs.req("GET", "/api/auth/me")
+            assert st_me_adm == 200 and me_adm["perfil_ia"]["nivel_pct"] == 100
+            assert st_me_cs == 200 and me_cs["perfil_ia"]["nivel_pct"] == 70
+
+            # Garante trava de Administrador Único (não permite 2º ADMIN)
+            st_dup_adm, _ = admin.req("POST", "/api/usuarios", {
+                "nome_completo": "Segundo Admin", "username": "admin2",
+                "email": "admin2@teste.local", "papel": "ADMINISTRADOR", "senha": "AdminPassword99!",
+            })
+            assert st_dup_adm == 400, f"Esperava bloqueio 400 de 2º admin, obteve {st_dup_adm}"
+
+            # Registra uma venda real e verifica isolamento 100% Admin vs 70% Usuário no contexto da IA
+            admin.req("POST", "/api/vendas", {
+                "produto_nome": "Suporte Secreto", "canal": "shopee_2026",
+                "quantidade": 5, "preco_unitario": 80.0, "custo_unitario": 20.0,
+            })
+            ctx_adm = ctx.ollama._montar_contexto_autorizado(me_adm["usuario"], me_adm["perfil_ia"])
+            ctx_usr = ctx.ollama._montar_contexto_autorizado(me_cs["usuario"], me_cs["perfil_ia"])
+            assert "Faturamento R$ 400,00" in ctx_adm and "Lucro líquido R$ 300,00" in ctx_adm
+            assert "400,00" not in ctx_usr and "300,00" not in ctx_usr
+
+            # Memória ADMIN_ONLY vs COMPARTILHADO + aprovação de sugestão do usuário 70%
+            st_m1, m_priv = admin.req("POST", "/api/agente/memoria", {
+                "categoria": "regra_negocio",
+                "conteudo": "Meta secreta do administrador: margem mínima de 45% em peças premium.",
+                "escopo": "ADMIN_ONLY",
+            })
+            assert st_m1 == 200 and m_priv["memoria"]["escopo"] == "ADMIN_ONLY" and m_priv["memoria"]["status"] == "ativo"
+
+            st_m2, m_usr_sug = cli_cs.req("POST", "/api/agente/memoria", {
+                "categoria": "impressora",
+                "conteudo": "Na Ender 3 limpar mesa com álcool isopropílico antes de imprimir PETG.",
+                "escopo": "ADMIN_ONLY",  # usuário comum nunca pode criar ADMIN_ONLY
+            })
+            assert st_m2 == 200 and m_usr_sug["memoria"]["escopo"] == "COMPARTILHADO"
+            assert m_usr_sug["memoria"]["status"] == "pendente_aprovacao"
+
+            # Usuário 70% NÃO enxerga memória ADMIN_ONLY
+            _, list_m_cs = cli_cs.req("GET", "/api/agente/memoria")
+            assert all(m["escopo"] == "COMPARTILHADO" for m in list_m_cs["memorias"])
+
+            # Admin aprova a sugestão do usuário
+            st_ap, ap_res = admin.req("POST", "/api/agente/memoria/gerenciar", {
+                "id": m_usr_sug["memoria"]["id"], "acao": "aprovar",
+            })
+            assert st_ap == 200 and ap_res["memoria"]["status"] == "ativo"
+
+            # Chat REAL com Ollama (usou_ollama=True, zero simulação!) + Pesquisa Web + Feedback
             st_ag, ag_data = admin.req("GET", "/api/agente/status")
-            assert st_ag == 200 and "ollama" in ag_data
-            st_ch, ch_data = admin.req("POST", "/api/agente/chat", {"mensagem": "Qual meu produto mais rentável?"})
-            assert st_ch == 200 and len(ch_data["resposta"]) > 20
+            assert st_ag == 200 and ag_data["ollama"]["online"] is True
+            assert len(ag_data["ollama"]["modelos"]) >= 1, "Esperava pelo menos 1 modelo real instalado no Ollama!"
+
+            st_ch, ch_data = admin.req("POST", "/api/agente/chat", {
+                "mensagem": "Qual a temperatura recomendada para PLA na Kobra X? Pesquise se precisar.",
+                "pesquisar_web": True,
+            })
+            assert st_ch == 200 and ch_data.get("usou_ollama") is True, f"Falha chat real: status={st_ch}, data={ch_data}"
+            assert ch_data["nivel_ia_pct"] == 100 and len(ch_data["resposta"]) > 10
+            assert ch_data["chat_id"] > 0
+
+            # Feedback + correção alimenta aprendizado
+            st_fb, fb_data = admin.req("POST", "/api/agente/feedback", {
+                "chat_id": ch_data["chat_id"],
+                "avaliacao": -1,
+                "correcao": "Na nossa Kobra X sempre usamos PLA a 205C e mesa a 60C.",
+            })
+            assert st_fb == 200 and fb_data["memoria_criada"]["status"] == "ativo"
+
+            # Relatório real
             st_rel, rel_data = admin.req("POST", "/api/relatorios/gerar", {"tipo": "diario"})
             assert st_rel == 200 and "Relatório Diario" in rel_data["relatorio"]["titulo"]
-            print(f"[OK 8/10] Central IA / Ollama (online={ag_data['ollama']['online']}, modelos={len(ag_data['ollama']['modelos'])}) + Chat + Relatório")
+            print(
+                f"[OK 8/10] IA REAL ({ch_data['modelo']}, {ch_data['duracao_ms']}ms) + 100%/70% + "
+                f"Pesquisa Web ({len(ch_data['fontes_web'])} fontes) + Aprendizado + Admin Único"
+            )
 
             # 9. Concorrência SQLite WAL (8 threads simultâneas)
             def _worker(idx: int) -> int:

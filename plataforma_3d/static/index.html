@@ -510,9 +510,9 @@
 
             <div data-perm="agente.configurar" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
               <div class="field">
-                <label for="agPullModelo">Baixar novo modelo no Ollama (ex.: llama3.2:3b, qwen2.5:3b, gemma3:4b)</label>
+                <label for="agPullModelo">Baixar novo modelo no Ollama (para 4 GB RAM: qwen2.5:0.5b ou qwen2.5:1.5b)</label>
                 <div style="display:flex; gap:8px;">
-                  <input id="agPullModelo" type="text" placeholder="llama3.2:3b" />
+                  <input id="agPullModelo" type="text" placeholder="qwen2.5:0.5b" />
                   <button type="button" class="btn success" id="btnPullModelo">Baixar Modelo</button>
                 </div>
               </div>
@@ -522,6 +522,12 @@
 
           <div class="card">
             <div class="card-head">
+              <h2>Política de Acesso IA (100% Admin / 70% Usuários)</h2>
+              <span id="agNivelPill" class="pill blue">Nível IA...</span>
+            </div>
+            <div id="agPoliticaBox" class="muted" style="font-size:0.83rem; line-height:1.6;"></div>
+            <hr style="border:none; border-top:1px solid var(--border); margin:12px 0;" />
+            <div class="card-head" style="margin-bottom:8px;">
               <h2>Relatórios Automáticos &amp; Auditoria do Agente</h2>
               <div style="display:flex; gap:6px;" data-perm="relatorios.gerar">
                 <button type="button" class="btn sm primary" id="btnRelDiario">Gerar Diário</button>
@@ -530,6 +536,114 @@
             </div>
             <div id="relatoriosLista" style="margin-bottom:10px;"></div>
             <div id="relatorioConteudo" class="report-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Pesquisa Profunda Multi-IA — Melhor Valor &amp; Acessibilidade</h2>
+              <div class="muted">Pesquisa livre em múltiplas fontes reais (APIs 3D Lab, 3D Fila, 3D Prime + Web BR + Notícias), ranqueia menor preço + acessibilidade e grava aprendizado automático.</div>
+            </div>
+          </div>
+          <form id="pesqProfForm" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+            <input id="pesqProfQuery" type="text" required style="flex:1; min-width:240px;" placeholder="Ex.: filamento PLA 1kg preto, PETG resistente, bico 0.4mm Kobra X, suporte celular 3D..." />
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.82rem;">
+              <input type="checkbox" id="pesqProfUsarColabs" checked /> Usar IAs Colaboradoras (se ativas)
+            </label>
+            <button type="submit" class="btn primary" id="btnPesqProf">Pesquisar Valor &amp; Acessibilidade</button>
+          </form>
+          <div id="pesqProfResult" class="hidden">
+            <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); margin-bottom:12px;">
+              <div class="kpi green"><div class="kpi-label">🏆 Melhor Valor Real</div><div class="kpi-val" style="font-size:1.05rem;" id="ppMelhorVal">—</div><div class="kpi-sub" id="ppMelhorValSub"></div></div>
+              <div class="kpi blue"><div class="kpi-label">🚚 Melhor Acessibilidade</div><div class="kpi-val" style="font-size:1.05rem;" id="ppMelhorAcess">—</div><div class="kpi-sub" id="ppMelhorAcessSub"></div></div>
+              <div class="kpi"><div class="kpi-label">🤖 IAs &amp; Aprendizado</div><div class="kpi-val" style="font-size:0.95rem;" id="ppIasUsadas">—</div><div class="kpi-sub" id="ppAprendSub"></div></div>
+            </div>
+            <div id="ppSintese" class="report-box" style="margin-bottom:12px;"></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>#</th><th>Oferta / Produto</th><th>Loja / Fonte</th><th class="num">Preço</th><th class="num">Acessibilidade</th><th class="num">Geral</th><th>Link</th></tr></thead>
+                <tbody id="ppOfertasBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="ppHistBox" class="muted" style="font-size:0.8rem; margin-top:8px;"></div>
+        </div>
+
+        <div class="card" data-perm="agente.configurar">
+          <div class="card-head">
+            <div>
+              <h2>IAs Colaboradoras (Multi-IA — Exclusivo 100% Administrador)</h2>
+              <div class="muted">Conecte outras IAs (Gemini, Groq, OpenRouter, OpenAI ou outro Ollama na rede) para ampliar pesquisas e ensinar sua IA local permanentemente.</div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn sm" data-preset-ia="gemini">Preset Gemini</button>
+              <button type="button" class="btn sm" data-preset-ia="groq">Preset Groq</button>
+              <button type="button" class="btn sm" data-preset-ia="openrouter">Preset OpenRouter</button>
+              <button type="button" class="btn sm" data-preset-ia="ollama_remoto">Preset Ollama Rede</button>
+            </div>
+          </div>
+          <form id="colabIaForm" class="form-grid" style="margin-bottom:10px;">
+            <div class="field"><label for="colNome">Nome</label><input id="colNome" type="text" required placeholder="Ex.: Gemini Flash Pesquisa" /></div>
+            <div class="field"><label for="colProv">Provedor</label>
+              <select id="colProv">
+                <option value="gemini">Google Gemini API</option>
+                <option value="openai_compat">OpenAI / Groq / OpenRouter / DeepSeek</option>
+                <option value="ollama_remoto">Outro Ollama na Rede Local</option>
+              </select>
+            </div>
+            <div class="field"><label for="colUrl">URL Base da API</label><input id="colUrl" type="text" required placeholder="https://generativelanguage.googleapis.com" /></div>
+            <div class="field"><label for="colModelo">Modelo</label><input id="colModelo" type="text" required placeholder="gemini-2.5-flash" /></div>
+            <div class="field"><label for="colKey">Chave API (salva só neste servidor)</label><input id="colKey" type="password" placeholder="Cole sua API Key (vazio para Ollama remoto)" /></div>
+            <div class="field" style="display:flex; align-items:flex-end;">
+              <button type="submit" class="btn success" style="width:100%; justify-content:center;">Salvar IA Colaboradora</button>
+            </div>
+          </form>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Nome</th><th>Provedor / Modelo</th><th>Status</th><th>Ações</th></tr></thead>
+              <tbody id="agColabsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Cérebro &amp; Aprendizado Contínuo da IA (Memória Persistente)</h2>
+              <div class="muted" id="agMemStats">A IA aprende com pesquisas web reais, Garimpo, Radar, correções e regras ensinadas por você.</div>
+            </div>
+            <button type="button" class="btn sm success" id="btnConsolidarAprend" data-perm="agente.configurar">🧠 Consolidar Padrões Reais Agora</button>
+          </div>
+          <form id="ensinarIaForm" style="display:grid; grid-template-columns: 160px 1fr 165px auto; gap:8px; align-items:end; margin-bottom:12px;">
+            <div class="field" style="margin:0;">
+              <label for="memCat">Categoria</label>
+              <select id="memCat">
+                <option value="regra_negocio">Regra do negócio</option>
+                <option value="impressora">Impressora / Perfil</option>
+                <option value="filamento">Filamento / Fornecedor</option>
+                <option value="produto">Produto / Mercado</option>
+                <option value="operacional">Operacional</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="memConteudo">Ensinar novo conhecimento à IA</label>
+              <input id="memConteudo" type="text" required placeholder="Ex.: Na Kobra X, usar 205°C e mesa 60°C para PLA 3D Lab preto..." />
+            </div>
+            <div class="field" style="margin:0;" data-perm="agente.configurar">
+              <label for="memEscopo">Escopo</label>
+              <select id="memEscopo">
+                <option value="COMPARTILHADO">Compartilhado (70% e 100%)</option>
+                <option value="ADMIN_ONLY">Privado (Somente 100% Admin)</option>
+              </select>
+            </div>
+            <button type="submit" class="btn primary">Ensinar IA</button>
+          </form>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Categoria / Escopo</th><th>Conhecimento Aprendido</th><th>Fonte / Status</th><th class="num">Usos</th><th>Ações</th></tr></thead>
+              <tbody id="agMemBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -654,8 +768,8 @@
                 <select id="nuPapel">
                   <option value="OPERADOR">OPERADOR (usa módulos e cadastra produtos)</option>
                   <option value="CONSULTA">CONSULTA (somente visualização)</option>
-                  <option value="ADMINISTRADOR">ADMINISTRADOR (acesso total)</option>
                 </select>
+                <div class="muted" style="font-size:0.75rem;">Somente a conta principal pode ser ADMINISTRADOR.</div>
               </div>
               <div class="field"><label for="nuSenha">Senha inicial (mín. 6 caracteres)</label><input id="nuSenha" type="password" required minlength="6" /></div>
               <button type="submit" class="btn primary">Cadastrar Usuário</button>
@@ -672,14 +786,23 @@
 <div id="chatDrawer" class="chat-drawer hidden">
   <div class="chat-head">
     <div>
-      <strong>Assistente IA Local (Ollama)</strong>
-      <div style="font-size:0.75rem; color:#94a3b8;" id="chatSub">Conhece seus dados autorizados</div>
+      <strong>IA Local Real (Ollama) <span id="chatTierBadge" class="pill blue" style="margin-left:6px; font-size:0.7rem;">100%</span></strong>
+      <div style="font-size:0.74rem; color:#94a3b8;" id="chatSub">Pesquisa real + aprendizado contínuo</div>
     </div>
-    <button type="button" id="btnCloseChat" class="btn sm" style="background:transparent; color:#fff; border-color:#475569;">✕</button>
+    <div style="display:flex; gap:4px;">
+      <button type="button" id="btnLimparChat" class="btn sm" title="Limpar conversa atual (mantém memórias aprendidas)" style="background:transparent; color:#cbd5e1; border-color:#475569;">Limpar</button>
+      <button type="button" id="btnCloseChat" class="btn sm" style="background:transparent; color:#fff; border-color:#475569;">✕</button>
+    </div>
+  </div>
+  <div class="chat-toolbar">
+    <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.76rem; cursor:pointer;">
+      <input type="checkbox" id="chatWebToggle" /> 🌐 Forçar pesquisa na web
+    </label>
+    <span class="muted" style="font-size:0.73rem;">Dica: digite <code>aprenda que ...</code> para ensinar</span>
   </div>
   <div id="chatMsgs" class="chat-msgs"></div>
   <form id="chatForm" class="chat-form">
-    <input id="chatInput" type="text" placeholder="Pergunte sobre lucros, filamentos, produtos..." autocomplete="off" />
+    <input id="chatInput" type="text" placeholder="Pergunte, pesquise ou digite 'aprenda que...'" autocomplete="off" />
     <button type="submit" class="btn primary sm" id="btnSendChat">Enviar</button>
   </form>
 </div>

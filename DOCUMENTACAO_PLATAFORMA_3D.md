@@ -1,13 +1,14 @@
-# Plataforma 3D Inteligente — Documentação Técnica e Operacional (v3.0)
+# Plataforma 3D Inteligente — Documentação Técnica e Operacional (v3.3.0)
 
 ## 1. Arquitetura Implementada
 O sistema evolui a calculadora existente preservando **100%** dos arquivos e regras anteriores (`calculadora_impressao_3d (1).py`, `app_web_celular/`, `Calculadora3D.exe`):
 
-- **`plataforma_3d/database.py`** — Banco SQLite persistente em modo WAL (`dados/plataforma_3d.db`) com 15 tabelas, migração automática de dados legados (`config_atual.json` / `historico_calculos.csv`) e backup online consistente (`dados/backups/`).
+- **`plataforma_3d/database.py`** — Banco SQLite persistente em modo WAL (`dados/plataforma_3d.db`) com 18 tabelas (incluindo `estudio_modelos`, `ia_memoria` e `ia_feedback`), trava de **Administrador Único**, migração automática de dados legados e backup online consistente (`dados/backups/`).
 - **`plataforma_3d/security.py`** — Hash de senhas com **Argon2id** (`argon2-cffi`, fallback `scrypt`), tokens de sessão 256-bit armazenados em SHA-256, cookies `HttpOnly; SameSite=Lax`, proteção CSRF, bloqueio contra força bruta (5 tentativas = 15 min), rate limiting por IP e controle RBAC (`ADMINISTRADOR`, `OPERADOR`, `CONSULTA`).
 - **`plataforma_3d/calculator.py`** — Motor integrado ao legado (Shopee out/2026, TikTok Shop 2026 + Frete 6% teto R$ 50 + Afiliado, ML Clássico/Premium, Venda Direta, Anycubic Kobra X 110 W, Creality Ender 3 125 W, ANEEL/Dólar/IPCA) acrescido de mão de obra, manutenção separada, rentabilidade por hora (R$/h), ROI e simulação matricial.
-- **`plataforma_3d/ollama_agent.py`** — Integração configurável com a API local do Ollama (`/api/tags`, `/api/version`, `/api/chat`, `/api/pull`), controle de concorrência (`Semaphore(1)`), chat contextual filtrado por permissão do usuário, relatórios automáticos e recomendações pendentes de aprovação administrativa.
-- **`plataforma_3d/research_engine.py`** — **Garimpo Inteligente de Filamentos** (APIs públicas 3D Lab e 3D Fila + Busca Web RSS) e **Radar de Produtos Vencedores** (Busca Web RSS + Google Trends BR + calculadora real + análise Ollama opcional). Nunca inventa preços ou frete.
+- **`plataforma_3d/ollama_agent.py`** — **IA Local REAL via Ollama** (`qwen2.5:0.5b` rápido para 4 GB RAM + `qwen2.5:1.5b` opcional), zero respostas simuladas, pesquisa web real integrada, aprendizado contínuo persistente (RAG local em SQLite + ensino direto + feedback `👍/👎`) e política estrita de capacidade **100% Administrador / 70% Usuários** validada no servidor.
+- **`plataforma_3d/research_engine.py`** — **Garimpo Inteligente de Filamentos** (APIs públicas 3D Lab e 3D Fila + Busca Web RSS), **Radar de Produtos Vencedores** (Busca Web RSS + Google Trends BR + calculadora real + parecer Ollama) e **Pesquisa Web Real** (Bing RSS + DuckDuckGo) com consolidação automática de aprendizado na memória da IA.
+- **`plataforma_3d/studio_engine.py`** — **Estúdio 3D** integrado como aba interna (Visualizador 3D, Configurador paramétrico, Editor, Conversor STL/OBJ, Preparação, integração com fatiadores Windows e análise via Ollama real).
 - **`plataforma_3d/scheduler.py`** — Agendador em segundo plano configurável (filamentos, radar, indicadores, rentabilidade, relatórios diário/semanal, saúde do Ollama e backup automático).
 - **`plataforma_3d/server.py` + `plataforma_3d/static/`** — Servidor HTTP multiusuário em rede local + Dashboard executivo responsivo com chat flutuante IA.
 

@@ -34,7 +34,7 @@ from .calculator import (
     simular_cenarios,
 )
 from .database import Database, obter_diretorio_base_bundle
-from .ollama_agent import OllamaAgent
+from .ollama_agent import OllamaAgent, obter_perfil_ia
 from .research_engine import CATEGORIAS_RADAR, MATERIAIS_PADRAO, executar_garimpo_filamentos, executar_radar_produtos
 from .scheduler import AutomationManager
 from .security import RateLimiter, algoritmo_hash_ativo, tem_permissao
@@ -215,6 +215,7 @@ def criar_handler(ctx: PlataformaContext):
                         "usuario": sess["usuario"],
                         "csrf_token": sess["csrf_token"],
                         "permissoes": sorted(PERMISSOES_POR_PAPEL.get(sess["usuario"]["papel"], set())),
+                        "perfil_ia": obter_perfil_ia(sess["usuario"]["papel"]),
                     })
                     return
 
@@ -345,11 +346,47 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.ver")
                     if not sess:
                         return
+                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    is_adm = perfil_ia["is_admin"]
                     self._send_json({
                         "ollama": ctx.ollama.verificar_status(),
                         "config": ctx.ollama.get_config(),
+                        "perfil_ia": perfil_ia,
+                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm),
+                        "memorias": ctx.db.listar_memorias_ia(incluir_admin_only=is_adm, incluir_pendentes=is_adm, limite=80),
+                        "colaboradores": ctx.db.listar_colaboradores_ia(incluir_chave_real=False) if is_adm else [],
+                        "pesquisas_profundas": ctx.db.listar_pesquisas_profundas(
+                            apenas_usuario_id=None if is_adm else sess["usuario"]["id"],
+                            limite=15,
+                        ),
                         "historico": ctx.db.listar_atividades_agente(limite=50),
-                        "relatorios": ctx.db.listar_relatorios(limite=20),
+                        "relatorios": ctx.db.listar_relatorios(limite=20) if is_adm else [],
+                    })
+                    return
+
+                if path == "/api/agente/colaboradores":
+                    sess = self._exigir_auth("agente.configurar")
+                    if not sess:
+                        return
+                    self._send_json({"colaboradores": ctx.db.listar_colaboradores_ia(incluir_chave_real=False)})
+                    return
+
+                if path == "/api/agente/memoria":
+                    sess = self._exigir_auth("agente.chat")
+                    if not sess:
+                        return
+                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    is_adm = perfil_ia["is_admin"]
+                    cat = (qs.get("categoria") or [""])[0]
+                    self._send_json({
+                        "perfil_ia": perfil_ia,
+                        "stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm),
+                        "memorias": ctx.db.listar_memorias_ia(
+                            incluir_admin_only=is_adm,
+                            incluir_pendentes=is_adm,
+                            categoria=cat,
+                            limite=100,
+                        ),
                     })
                     return
 
@@ -357,7 +394,13 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.chat")
                     if not sess:
                         return
-                    self._send_json({"mensagens": ctx.db.listar_chat(sess["usuario"]["id"])})
+                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    self._send_json({
+                        "mensagens": ctx.db.listar_chat(sess["usuario"]["id"]),
+                        "perfil_ia": perfil_ia,
+                        "ollama": ctx.ollama.verificar_status(),
+                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=perfil_ia["is_admin"]),
+                    })
                     return
 
                 if path == "/api/relatorios":
@@ -742,51 +785,20 @@ def criar_handler(ctx: PlataformaContext):
                     suporte = bool(body.get("usar_suporte", False))
                     imp_id = str(analise.get("impressora", "anycubic_kobra_x"))
                     imp_nome = PERFIS_MESA.get(imp_id, {}).get("nome", imp_id)
-                    resumo_tecnico = (
-                        f"Peça: {nome} | Impressora: {imp_nome} | Material: {analise.get('material', 'PLA')} | "
-                        f"Dimensões: {analise.get('dim_x_mm', 0)} × {analise.get('dim_y_mm', 0)} × {analise.get('dim_z_mm', 0)} mm | "
-                        f"Cabe na mesa: {'Sim' if analise.get('cabe_na_mesa', True) else 'NÃO (excede volume)'} | "
-                        f"Triângulos: {analise.get('triangulos', 0)} | Volume sólido: {analise.get('volume_solido_cm3', 0)} cm³ | "
-                        f"Peso estimado: {analise.get('peso_estimado_g', 0)} g | Tempo estimado: {analise.get('tempo_estimado_h', 0)} h | "
-                        f"Camada: {camada} mm | Infill: {infill}% | Suportes: {'Sim' if suporte else 'Não'}."
-                    )
-                    st = ctx.ollama.verificar_status()
-                    modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
-                    usou_ollama = False
-                    if st["online"] and modelo:
-                        try:
-                            resposta = ctx.ollama.gerar_chat(
-                                system_prompt=(
-                                    "Você é especialista em impressão 3D FDM (Anycubic Kobra X e Creality Ender 3). "
-                                    "Responda em português com recomendações diretas de orientação, aderência, suportes, velocidade e economia de filamento."
-                                ),
-                                user_prompt=f"{resumo_tecnico}\n\nPedido do usuário: {pergunta}",
-                                modelo_override=modelo,
-                                max_tokens=450,
-                            )
-                            usou_ollama = True
-                        except Exception as exc:
-                            resposta = f"[Ollama indisponível: {exc}]\n\n"
-                    else:
-                        resposta = ""
-
-                    if not usou_ollama:
-                        dicas = []
-                        if not analise.get("cabe_na_mesa", True):
-                            dicas.append("⚠️ A peça excede o volume da mesa selecionada! Reduza a escala ou rotacione no Editor antes de fatiar.")
-                        if float(analise.get("dim_z_mm", 0)) > max(float(analise.get("dim_x_mm", 1)), float(analise.get("dim_y_mm", 1))) * 1.8:
-                            dicas.append("📐 Peça alta com base estreita: recomenda-se usar Brim (5–8 mm) para evitar descolamento.")
-                        if analise.get("material", "PLA") in ("PETG", "ABS"):
-                            dicas.append("🔥 Material técnico: use mesa aquecida adequada (PETG ~75°C / ABS ~100°C com câmara fechada) e reduza ventilação.")
-                        else:
-                            dicas.append("✅ Para PLA, bico ~205°C e mesa ~60°C com camada 0,20 mm oferecem ótimo equilíbrio entre qualidade e tempo.")
-                        if infill > 35:
-                            dicas.append(f"💡 Infill em {infill:.0f}% pode ser reduzido para 15–20% (padrão Gyroid) com 3 paredes para economizar filamento sem perder resistência.")
-                        resposta += (
-                            f"Diagnóstico técnico ({resumo_tecnico}):\n- " + "\n- ".join(dicas) +
-                            "\n\n(Ollama local está sem modelo baixado — baixe ex. 'llama3.2:3b' na Central do Agente IA para parecer completo de IA.)"
+                    try:
+                        res = ctx.ollama.analisar_peca_estudio(
+                            sess["usuario"],
+                            nome,
+                            analise,
+                            pergunta,
+                            infill_pct=infill,
+                            camada_mm=camada,
+                            usar_suporte=suporte,
+                            imp_nome=imp_nome,
                         )
-                    self._send_json({"ok": True, "usou_ollama": usou_ollama, "modelo": modelo if usou_ollama else "", "resposta": resposta})
+                        self._send_json(res)
+                    except RuntimeError as exc:
+                        self._send_json({"ok": False, "usou_ollama": False, "erro": str(exc)}, status=503)
                     return
 
                 # ---- Produtos ----
@@ -848,13 +860,13 @@ def criar_handler(ctx: PlataformaContext):
                     self._send_json({"ok": True, "resultado": res})
                     return
 
-                # ---- Agente IA (Ollama) ----
+                # ---- Agente IA (Ollama Real + Memória + Pesquisa + 100%/70%) ----
                 if path == "/api/agente/config" and method == "POST":
                     sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
                     if not sess:
                         return
                     u = sess["usuario"]["username"]
-                    for k in ("ollama_url", "ollama_modelo", "ollama_temperatura", "ollama_max_tokens", "ollama_timeout_seg"):
+                    for k in ("ollama_url", "ollama_modelo", "ollama_temperatura", "ollama_max_tokens", "ollama_num_ctx", "ollama_timeout_seg"):
                         if k in body:
                             ctx.db.set_config(k, body[k], u)
                     ctx.db.registrar_auditoria(sess["usuario"]["id"], u, "configurar_ollama", "agente", ip, json.dumps({k: body.get(k) for k in ("ollama_url", "ollama_modelo")}))
@@ -891,8 +903,149 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.chat", verificar_csrf=True)
                     if not sess:
                         return
-                    res = ctx.ollama.chat_usuario(sess["usuario"], body.get("mensagem", ""))
-                    self._send_json({"ok": True, **res})
+                    try:
+                        res = ctx.ollama.chat_usuario(
+                            sess["usuario"],
+                            body.get("mensagem", ""),
+                            forcar_pesquisa=bool(body.get("pesquisar_web", False)),
+                        )
+                        self._send_json({"ok": True, **res})
+                    except RuntimeError as exc:
+                        self._send_json({"ok": False, "usou_ollama": False, "erro": str(exc)}, status=503)
+                    return
+
+                if path == "/api/agente/chat/limpar" and method == "POST":
+                    sess = self._exigir_auth("agente.chat", verificar_csrf=True)
+                    if not sess:
+                        return
+                    ctx.db.limpar_chat(sess["usuario"]["id"])
+                    self._send_json({"ok": True})
+                    return
+
+                if path == "/api/agente/feedback" and method == "POST":
+                    sess = self._exigir_auth("agente.chat", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.db.registrar_feedback_ia(
+                        int(body["chat_id"]),
+                        sess["usuario"]["id"],
+                        int(body.get("avaliacao", 1)),
+                        str(body.get("correcao", "")),
+                        sess["usuario"]["papel"],
+                        sess["usuario"]["username"],
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "feedback_ia", "agente", ip, f"chat_id={body['chat_id']} av={res['avaliacao']}",
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/agente/memoria" and method == "POST":
+                    sess = self._exigir_auth("agente.chat", verificar_csrf=True)
+                    if not sess:
+                        return
+                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    is_adm = perfil_ia["is_admin"]
+                    escopo_req = str(body.get("escopo", "COMPARTILHADO")).upper()
+                    escopo = "ADMIN_ONLY" if (is_adm and escopo_req == "ADMIN_ONLY") else "COMPARTILHADO"
+                    conteudo = str(body.get("conteudo", "")).strip()
+                    cat = str(body.get("categoria", "regra_negocio")).strip() or "regra_negocio"
+                    chave = str(body.get("chave", "")).strip() or f"manual_{int(time.time())}"
+                    mem = ctx.db.salvar_memoria_ia(
+                        categoria=cat,
+                        chave=chave,
+                        conteudo=conteudo,
+                        fonte="ensino_admin" if is_adm else "sugestao_usuario",
+                        escopo=escopo,
+                        status="ativo" if is_adm else "pendente_aprovacao",
+                        confianca=0.98 if is_adm else 0.78,
+                        criado_por=sess["usuario"]["username"],
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "ensinar_ia", "ia_memoria", ip, f"ID {mem['id']} ({mem['escopo']}/{mem['status']})",
+                    )
+                    self._send_json({"ok": True, "memoria": mem})
+                    return
+
+                if path == "/api/agente/memoria/gerenciar" and method == "POST":
+                    sess = self._exigir_auth("agente.aprovar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    mid = int(body["id"])
+                    acao = str(body["acao"])
+                    upd = ctx.db.gerenciar_memoria_ia(mid, acao)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        f"memoria_{acao}", "ia_memoria", ip, f"ID {mid}",
+                    )
+                    self._send_json({"ok": True, "memoria": upd})
+                    return
+
+                if path == "/api/agente/pesquisa-profunda" and method == "POST":
+                    sess = self._exigir_auth("agente.chat", verificar_csrf=True)
+                    if not sess:
+                        return
+                    try:
+                        res = ctx.ollama.pesquisa_profunda_multi_ia(
+                            sess["usuario"],
+                            body.get("consulta", ""),
+                            objetivo=str(body.get("objetivo", "valor_e_acessibilidade")),
+                            usar_colaboradores=bool(body.get("usar_colaboradores", True)),
+                        )
+                        ctx.db.registrar_auditoria(
+                            sess["usuario"]["id"], sess["usuario"]["username"],
+                            "pesquisa_profunda_ia", "agente", ip, str(body.get("consulta", ""))[:120],
+                        )
+                        self._send_json(res)
+                    except RuntimeError as exc:
+                        self._send_json({"ok": False, "erro": str(exc)}, status=503)
+                    return
+
+                if path == "/api/agente/consolidar-aprendizado" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.ollama.consolidar_aprendizado_sistema(sess["usuario"])
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "consolidar_aprendizado", "ia_memoria", ip, f"{res['padroes_consolidados']} padrões",
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/agente/colaboradores" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    colab = ctx.db.salvar_colaborador_ia(body)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "salvar_colaborador_ia", "ia_colaboradores", ip, f"{colab['nome']} ({colab['provedor']}:{colab['modelo']})",
+                    )
+                    self._send_json({"ok": True, "colaborador": colab})
+                    return
+
+                if path == "/api/agente/colaboradores/testar" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.ollama.testar_colaborador_ia(int(body["id"]))
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/agente/colaboradores/") and method == "DELETE":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    cid = int(path.rsplit("/", 1)[-1])
+                    ctx.db.excluir_colaborador_ia(cid)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "excluir_colaborador_ia", "ia_colaboradores", ip, f"ID {cid}",
+                    )
+                    self._send_json({"ok": True})
                     return
 
                 if path == "/api/relatorios/gerar" and method == "POST":

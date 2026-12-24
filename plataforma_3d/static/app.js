@@ -29,6 +29,7 @@ let APP = {
   user: null,
   csrf: "",
   perms: new Set(),
+  perfilIa: null,
   calcMeta: null,
   calcCanal: "shopee_2026",
   calcImp: "anycubic_kobra_x",
@@ -94,10 +95,12 @@ async function iniciarSessaoUI(meData) {
   APP.user = meData.usuario;
   APP.csrf = meData.csrf_token;
   APP.perms = new Set(meData.permissoes || []);
+  APP.perfilIa = meData.perfil_ia || null;
   document.getElementById("authScreen").classList.add("hidden");
   document.getElementById("appShell").classList.remove("hidden");
   document.getElementById("chatFab").classList.toggle("hidden", !hasPerm("agente.chat"));
-  document.getElementById("topUserPill").textContent = `${APP.user.nome_completo} (${APP.user.papel})`;
+  const pct = APP.perfilIa ? `${APP.perfilIa.nivel_pct}% IA` : "";
+  document.getElementById("topUserPill").textContent = `${APP.user.nome_completo} (${APP.user.papel}${pct ? " • " + pct : ""})`;
   aplicarPermissoesUI();
   await carregarView("dashboard");
 }
@@ -741,6 +744,115 @@ async function carregarCentralAgente() {
     document.getElementById("agPullStatus").textContent = "";
   }
 
+  // Política de acesso IA (100% Admin vs 70% Usuário)
+  const pIa = d.perfil_ia || APP.perfilIa || { nivel_pct: 70, rotulo: "70% Usuário", recursos_ativos: [], recursos_restritos: [] };
+  const nPill = document.getElementById("agNivelPill");
+  if (nPill) {
+    nPill.className = "pill " + (pIa.nivel_pct >= 100 ? "ok" : "blue");
+    nPill.textContent = pIa.rotulo;
+  }
+  const pBox = document.getElementById("agPoliticaBox");
+  if (pBox) {
+    const ativosHtml = (pIa.recursos_ativos || []).map(x => `<div>✅ ${esc(x)}</div>`).join("");
+    const restrHtml = (pIa.recursos_restritos || []).map(x => `<div>🔒 ${esc(x)}</div>`).join("");
+    pBox.innerHTML = ativosHtml + restrHtml;
+  }
+
+  // Base de Memória & Aprendizado Contínuo da IA
+  const ms = d.memoria_stats || {};
+  const mStatsEl = document.getElementById("agMemStats");
+  if (mStatsEl) {
+    mStatsEl.textContent =
+      `Conhecimentos ativos: ${ms.memorias_ativas || 0}` +
+      (ms.memorias_admin_only ? ` (${ms.memorias_admin_only} privados 100% Admin)` : "") +
+      (ms.memorias_pendentes ? ` • Pendentes de aprovação: ${ms.memorias_pendentes}` : "") +
+      ` • Feedbacks: 👍 ${ms.feedback_positivo || 0} / 👎 ${ms.feedback_negativo || 0}`;
+  }
+  const mems = d.memorias || [];
+  const mBody = document.getElementById("agMemBody");
+  if (mBody) {
+    mBody.innerHTML = mems.length
+      ? mems.map(m => {
+        const escBadge = m.escopo === "ADMIN_ONLY"
+          ? `<span class="pill warn">100% ADMIN</span>`
+          : `<span class="pill blue">COMPARTILHADO</span>`;
+        const stBadge = m.status === "ativo"
+          ? `<span class="pill ok">ativo</span>`
+          : `<span class="pill warn">${esc(m.status)}</span>`;
+        let acoes = "";
+        if (hasPerm("agente.aprovar")) {
+          if (m.status !== "ativo") acoes += `<button class="btn sm success" data-mem-act="aprovar" data-mem-id="${m.id}">Aprovar</button> `;
+          if (m.escopo === "COMPARTILHADO") acoes += `<button class="btn sm" data-mem-act="restringir_admin" data-mem-id="${m.id}">Só Admin</button> `;
+          else acoes += `<button class="btn sm" data-mem-act="compartilhar" data-mem-id="${m.id}">Compartilhar</button> `;
+          acoes += `<button class="btn sm danger" data-mem-act="excluir" data-mem-id="${m.id}">Excluir</button>`;
+        }
+        return `
+          <tr>
+            <td><strong>${esc(m.categoria)}</strong><div style="margin-top:3px;">${escBadge}</div></td>
+            <td style="font-size:0.83rem;">${esc(m.conteudo)}</td>
+            <td>${stBadge}<div class="muted" style="font-size:0.74rem; margin-top:3px;">${esc(m.fonte)} • ${esc(m.criado_por)}</div></td>
+            <td class="num">${m.acessos || 0}</td>
+            <td style="white-space:nowrap;">${acoes || "<span class='muted'>Somente leitura</span>"}</td>
+          </tr>`;
+      }).join("")
+      : `<tr><td colspan="5" class="muted">Nenhum conhecimento gravado ainda. Ensine uma regra acima, use o chat ou rode o Garimpo/Radar para a IA aprender.</td></tr>`;
+
+    mBody.querySelectorAll("[data-mem-act]").forEach(b => b.onclick = async () => {
+      try {
+        await api("/api/agente/memoria/gerenciar", {
+          method: "POST",
+          body: { id: Number(b.dataset.memId), acao: b.dataset.memAct },
+        });
+        toast("Base de conhecimento da IA atualizada!");
+        carregarCentralAgente();
+      } catch (e) { toast(e.message); }
+    });
+  }
+
+  // IAs Colaboradoras (100% Admin)
+  const colabs = d.colaboradores || [];
+  const cBody = document.getElementById("agColabsBody");
+  if (cBody) {
+    cBody.innerHTML = colabs.length
+      ? colabs.map(c => `
+        <tr>
+          <td><strong>${esc(c.nome)}</strong></td>
+          <td><code>${esc(c.provedor)}</code> • ${esc(c.modelo)}<div class="muted" style="font-size:0.74rem;">${esc(c.base_url)}</div></td>
+          <td><span class="pill ${c.ultimo_status === "online_ok" ? "ok" : (c.ultimo_status.startsWith("erro") ? "err" : "")}">${esc(c.ultimo_status)}</span> ${c.ultima_latencia_ms ? `<span class="muted" style="font-size:0.74rem;">${c.ultima_latencia_ms} ms</span>` : ""}</td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="btn sm" data-col-test="${c.id}">Testar</button>
+            <button type="button" class="btn sm danger" data-col-del="${c.id}">Remover</button>
+          </td>
+        </tr>`).join("")
+      : `<tr><td colspan="4" class="muted">Nenhuma IA colaboradora cadastrada ainda (o sistema usa o Ollama local). Use os presets acima para conectar Gemini, Groq, OpenRouter ou outro Ollama na rede.</td></tr>`;
+
+    cBody.querySelectorAll("[data-col-test]").forEach(b => b.onclick = async () => {
+      b.disabled = true; b.textContent = "Testando...";
+      try {
+        const r = await api("/api/agente/colaboradores/testar", { method: "POST", body: { id: Number(b.dataset.colTest) } });
+        toast(r.ok ? `✅ ${r.nome} OK (${r.latencia_ms} ms)!` : `❌ ${r.erro}`);
+        carregarCentralAgente();
+      } catch (e) { toast(e.message); carregarCentralAgente(); }
+    });
+    cBody.querySelectorAll("[data-col-del]").forEach(b => b.onclick = async () => {
+      if (!confirm("Remover esta IA colaboradora?")) return;
+      await api(`/api/agente/colaboradores/${b.dataset.colDel}`, { method: "DELETE" });
+      toast("IA colaboradora removida.");
+      carregarCentralAgente();
+    });
+  }
+
+  // Histórico recente de pesquisas profundas
+  const pps = d.pesquisas_profundas || [];
+  const ppHist = document.getElementById("ppHistBox");
+  if (ppHist) {
+    ppHist.innerHTML = pps.length
+      ? `<strong>Últimas pesquisas profundas salvas:</strong> ` + pps.slice(0, 5).map(p =>
+        `<span class="pill" style="margin:2px;">${esc(p.consulta)} (${p.total_fontes} fontes • ${p.aprendizados_gerados} aprend.)</span>`
+      ).join(" ")
+      : "Nenhuma pesquisa profunda executada ainda. Digite qualquer produto, filamento ou peça acima para testar.";
+  }
+
   // Relatórios
   const rels = d.relatorios || [];
   document.getElementById("relatoriosLista").innerHTML = rels.length
@@ -849,6 +961,125 @@ document.getElementById("btnRelSemanal").onclick = async () => {
   box.textContent = r.relatorio.conteudo_md;
   box.classList.remove("hidden");
 };
+
+document.getElementById("ensinarIaForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const conteudo = document.getElementById("memConteudo").value.trim();
+  if (!conteudo) return;
+  try {
+    const r = await api("/api/agente/memoria", {
+      method: "POST",
+      body: {
+        categoria: document.getElementById("memCat").value,
+        conteudo,
+        escopo: hasPerm("agente.configurar") ? document.getElementById("memEscopo").value : "COMPARTILHADO",
+      },
+    });
+    document.getElementById("memConteudo").value = "";
+    toast(
+      r.memoria.status === "ativo"
+        ? "Conhecimento aprendido e ativado na IA!"
+        : "Sugestão enviada para aprovação do Administrador!"
+    );
+    carregarCentralAgente();
+  } catch (ex) { toast(ex.message); }
+});
+
+document.getElementById("btnConsolidarAprend").onclick = async () => {
+  const btn = document.getElementById("btnConsolidarAprend");
+  btn.disabled = true; btn.textContent = "Consolidando padrões...";
+  try {
+    const r = await api("/api/agente/consolidar-aprendizado", { method: "POST", body: {} });
+    toast(`Auto-aprendizado concluído: ${r.padroes_consolidados} padrão(ões) reais consolidados!`);
+    carregarCentralAgente();
+  } catch (ex) { toast(ex.message); }
+  finally { btn.disabled = false; btn.textContent = "🧠 Consolidar Padrões Reais Agora"; }
+};
+
+document.getElementById("pesqProfForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = document.getElementById("pesqProfQuery").value.trim();
+  if (!q) return;
+  const btn = document.getElementById("btnPesqProf");
+  btn.disabled = true; btn.textContent = "Pesquisando lojas + web + IA...";
+  try {
+    const r = await api("/api/agente/pesquisa-profunda", {
+      method: "POST",
+      body: { consulta: q, usar_colaboradores: document.getElementById("pesqProfUsarColabs").checked },
+    });
+    const p = r.pesquisa;
+    document.getElementById("pesqProfResult").classList.remove("hidden");
+    const mv = p.melhor_valor || {};
+    const ma = p.melhor_acessibilidade || {};
+    document.getElementById("ppMelhorVal").textContent = mv.preco_por_kg || mv.preco
+      ? `${BRL(mv.preco_por_kg || mv.preco)}${mv.preco_por_kg ? "/kg" : ""}`
+      : "Consultar links";
+    document.getElementById("ppMelhorValSub").textContent = mv.titulo
+      ? `${mv.titulo.slice(0, 55)} • ${mv.fornecedor}`
+      : "Sem preço explícito nos snippets";
+    document.getElementById("ppMelhorAcess").textContent = ma.score_acessibilidade != null
+      ? `${ma.score_acessibilidade}/100 (${ma.fornecedor || ""})`
+      : "—";
+    document.getElementById("ppMelhorAcessSub").textContent = ma.motivos_acessibilidade || "";
+    document.getElementById("ppIasUsadas").textContent = p.ias_utilizadas || "Ollama Local";
+    document.getElementById("ppAprendSub").textContent =
+      `${p.total_fontes} fontes reais • ✨ ${p.aprendizados_gerados} aprendizados salvos (${(p.duracao_ms / 1000).toFixed(1)}s)`;
+    document.getElementById("ppSintese").textContent = p.sintese_ia || "";
+
+    const ofs = p.ofertas || [];
+    document.getElementById("ppOfertasBody").innerHTML = ofs.length
+      ? ofs.map((o, idx) => `
+        <tr>
+          <td>${idx + 1}</td>
+          <td><strong>${esc(o.titulo)}</strong><div class="muted" style="font-size:0.74rem;">${esc(o.disponibilidade)} • ${esc(o.motivos_acessibilidade || "")}</div></td>
+          <td>${esc(o.fornecedor)}<div class="muted" style="font-size:0.73rem;">${esc(o.fonte)}</div></td>
+          <td class="num ${o.preco_por_kg || o.preco ? "txt-green" : "muted"}">${o.preco_por_kg ? BRL(o.preco_por_kg) + "/kg" : (o.preco ? BRL(o.preco) : "Consultar")}</td>
+          <td class="num"><span class="pill ${o.score_acessibilidade >= 70 ? "ok" : "blue"}">${o.score_acessibilidade}/100</span></td>
+          <td class="num"><strong>${o.score_geral}</strong></td>
+          <td><a class="btn sm" href="${esc(o.link)}" target="_blank" rel="noopener">Abrir</a></td>
+        </tr>`).join("")
+      : `<tr><td colspan="7" class="muted">Nenhuma oferta retornada para esta consulta.</td></tr>`;
+
+    toast(`Pesquisa concluída com ${p.total_fontes} fontes e ${p.aprendizados_gerados} novos aprendizados!`);
+    carregarCentralAgente();
+  } catch (ex) { toast(ex.message); }
+  finally { btn.disabled = false; btn.textContent = "Pesquisar Valor & Acessibilidade"; }
+});
+
+const IA_PRESETS = {
+  gemini: { nome: "Google Gemini Flash", prov: "gemini", url: "https://generativelanguage.googleapis.com", modelo: "gemini-2.5-flash" },
+  groq: { nome: "Groq Llama 3.3 70B", prov: "openai_compat", url: "https://api.groq.com/openai/v1", modelo: "llama-3.3-70b-versatile" },
+  openrouter: { nome: "OpenRouter Free/Pro", prov: "openai_compat", url: "https://openrouter.ai/api/v1", modelo: "meta-llama/llama-3.3-70b-instruct:free" },
+  ollama_remoto: { nome: "Ollama Rede Local", prov: "ollama_remoto", url: "http://192.168.1.100:11434", modelo: "qwen2.5:7b" },
+};
+document.querySelectorAll("[data-preset-ia]").forEach(btn => btn.onclick = () => {
+  const p = IA_PRESETS[btn.dataset.presetIa];
+  if (!p) return;
+  document.getElementById("colNome").value = p.nome;
+  document.getElementById("colProv").value = p.prov;
+  document.getElementById("colUrl").value = p.url;
+  document.getElementById("colModelo").value = p.modelo;
+  toast(`Preset ${p.nome} preenchido! Cole sua API Key e clique em Salvar.`);
+});
+
+document.getElementById("colabIaForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/agente/colaboradores", {
+      method: "POST",
+      body: {
+        nome: document.getElementById("colNome").value.trim(),
+        provedor: document.getElementById("colProv").value,
+        base_url: document.getElementById("colUrl").value.trim(),
+        modelo: document.getElementById("colModelo").value.trim(),
+        api_key: document.getElementById("colKey").value.trim(),
+      },
+    });
+    document.getElementById("colKey").value = "";
+    toast("IA Colaboradora salva! Clique em Testar para validar a conexão.");
+    carregarCentralAgente();
+  } catch (ex) { toast(ex.message); }
+});
 
 /* ==================== 7. NOTIFICAÇÕES ==================== */
 
@@ -1080,15 +1311,84 @@ document.getElementById("novoUserForm").addEventListener("submit", async (e) => 
   } catch (ex) { toast(ex.message); }
 });
 
-/* ==================== CHAT FLUTUANTE COM AGENTE IA ==================== */
+/* ==================== CHAT FLUTUANTE COM AGENTE IA REAL ==================== */
+
+function renderMsgAssistantHtml(m) {
+  const chatId = m.id || m.chat_id || 0;
+  const modelo = m.modelo_ia || m.modelo || "";
+  const fontes = m.fontes_web || [];
+  const fontesHtml = fontes.length
+    ? `<div class="msg-sources"><strong>🌐 Fontes reais pesquisadas:</strong>${fontes.map(f =>
+      `<a href="${esc(f.url)}" target="_blank" rel="noopener">↗ ${esc(f.titulo)} (${esc(f.dominio || "")})</a>`
+    ).join("")}</div>`
+    : "";
+  const memHtml = m.memorias_usadas ? `<span>🧠 ${m.memorias_usadas} memória(s)</span>` : "";
+  const aprHtml = m.aprendeu_novo
+    ? `<span class="txt-green">✨ Aprendido (${esc(m.aprendeu_novo.status)})</span>`
+    : "";
+  const fbHtml = chatId
+    ? `<span style="margin-left:auto; display:inline-flex; gap:4px;">
+         <button type="button" class="fb-btn" data-fb-id="${chatId}" data-fb-val="1" title="Resposta útil">👍</button>
+         <button type="button" class="fb-btn" data-fb-id="${chatId}" data-fb-val="-1" title="Corrigir e ensinar IA">👎 Corrigir</button>
+       </span>`
+    : "";
+  const metaHtml = (modelo || memHtml || aprHtml || fbHtml)
+    ? `<div class="msg-meta">${modelo ? `<span>🤖 ${esc(modelo)}</span>` : ""}${memHtml}${aprHtml}${fbHtml}</div>`
+    : "";
+  return `<div class="msg assistant"><div style="white-space:pre-wrap;">${esc(m.mensagem || m.resposta || "")}</div>${fontesHtml}${metaHtml}</div>`;
+}
+
+function bindChatFeedback(container) {
+  container.querySelectorAll("[data-fb-id]").forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = "1";
+    btn.onclick = async () => {
+      const chatId = Number(btn.dataset.fbId);
+      const val = Number(btn.dataset.fbVal);
+      let correcao = "";
+      if (val < 0) {
+        correcao = prompt("Como a IA deveria responder ou qual regra ela deve aprender para as próximas vezes?") || "";
+        if (!correcao.trim()) return;
+      }
+      try {
+        const res = await api("/api/agente/feedback", {
+          method: "POST",
+          body: { chat_id: chatId, avaliacao: val, correcao },
+        });
+        toast(
+          val > 0
+            ? "Feedback positivo registrado!"
+            : (res.memoria_criada && res.memoria_criada.status === "ativo"
+              ? "Correção aprendida e ativada na memória da IA!"
+              : "Correção registrada e enviada para aprovação do Administrador!")
+        );
+      } catch (ex) { toast(ex.message); }
+    };
+  });
+}
 
 async function carregarChat() {
   const d = await api("/api/agente/chat");
+  const pIa = d.perfil_ia || APP.perfilIa;
+  const ol = d.ollama || {};
+  const ms = d.memoria_stats || {};
+  const badge = document.getElementById("chatTierBadge");
+  if (badge && pIa) {
+    badge.textContent = `${pIa.nivel_pct}% ${pIa.is_admin ? "Admin" : "Usuário"}`;
+    badge.className = "pill " + (pIa.is_admin ? "ok" : "blue");
+  }
+  const sub = document.getElementById("chatSub");
+  if (sub) {
+    const mod = ol.modelo_configurado || (ol.modelos && ol.modelos[0] ? ol.modelos[0].name : "sem modelo");
+    sub.textContent = `${ol.online ? "Ollama ONLINE" : "Ollama OFFLINE"} (${mod}) • 🧠 ${ms.memorias_ativas || 0} memórias`;
+  }
+
   const box = document.getElementById("chatMsgs");
   const msgs = d.mensagens || [];
   box.innerHTML = msgs.length
-    ? msgs.map(m => `<div class="msg ${m.papel === "user" ? "user" : "assistant"}">${esc(m.mensagem)}</div>`).join("")
-    : `<div class="msg assistant">Olá! Sou o Agente IA local integrado ao Ollama. Posso analisar seus lucros, custos, filamentos garimpados e oportunidades do Radar. Como posso ajudar?</div>`;
+    ? msgs.map(m => m.papel === "user" ? `<div class="msg user">${esc(m.mensagem)}</div>` : renderMsgAssistantHtml(m)).join("")
+    : `<div class="msg assistant">Olá! Sou a IA Local Real rodando no seu Ollama (<strong>${esc(pIa ? pIa.rotulo : "")}</strong>). Posso pesquisar na web em tempo real, analisar seus dados autorizados e aprender regras novas com você. Como posso ajudar?</div>`;
+  bindChatFeedback(box);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -1098,25 +1398,39 @@ document.getElementById("chatFab").onclick = () => {
   if (!dr.classList.contains("hidden")) carregarChat();
 };
 document.getElementById("btnCloseChat").onclick = () => document.getElementById("chatDrawer").classList.add("hidden");
+document.getElementById("btnLimparChat").onclick = async () => {
+  if (!confirm("Limpar o histórico visual desta conversa? As memórias aprendidas pela IA continuarão salvas.")) return;
+  try {
+    await api("/api/agente/chat/limpar", { method: "POST", body: {} });
+    await carregarChat();
+    toast("Conversa limpa. Memórias de longo prazo mantidas!");
+  } catch (ex) { toast(ex.message); }
+};
 
 document.getElementById("chatForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const inp = document.getElementById("chatInput");
+  const btn = document.getElementById("btnSendChat");
   const txt = inp.value.trim();
   if (!txt) return;
+  const forcarWeb = document.getElementById("chatWebToggle").checked;
   inp.value = "";
+  btn.disabled = true;
   const box = document.getElementById("chatMsgs");
   box.insertAdjacentHTML("beforeend", `<div class="msg user">${esc(txt)}</div>`);
-  box.insertAdjacentHTML("beforeend", `<div class="msg assistant" id="chatTyping">Analisando dados...</div>`);
+  box.insertAdjacentHTML("beforeend", `<div class="msg assistant" id="chatTyping">${forcarWeb ? "🌐 Pesquisando na web e pensando no Ollama local..." : "🤖 Consultando memórias e gerando resposta real no Ollama..."}</div>`);
   box.scrollTop = box.scrollHeight;
   try {
-    const r = await api("/api/agente/chat", { method: "POST", body: { mensagem: txt } });
+    const r = await api("/api/agente/chat", { method: "POST", body: { mensagem: txt, pesquisar_web: forcarWeb } });
     const typ = document.getElementById("chatTyping");
-    if (typ) typ.textContent = r.resposta;
+    if (typ) typ.outerHTML = renderMsgAssistantHtml(r);
+    bindChatFeedback(box);
     box.scrollTop = box.scrollHeight;
   } catch (ex) {
     const typ = document.getElementById("chatTyping");
-    if (typ) typ.textContent = `Erro: ${ex.message}`;
+    if (typ) typ.textContent = `⚠️ ${ex.message}`;
+  } finally {
+    btn.disabled = false;
   }
 });
 
