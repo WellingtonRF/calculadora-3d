@@ -1,0 +1,1061 @@
+# -*- coding: utf-8 -*-
+"""
+Servidor HTTP Multiusuário da Plataforma Inteligente de Impressão 3D.
+- Escuta em rede local (0.0.0.0:8080 por padrão) — acessível de qualquer PC/celular na LAN.
+- Sessões seguras (HttpOnly, SameSite=Lax), proteção CSRF, Rate-Limiting e RBAC no servidor.
+- Serve API REST JSON + Frontend SPA moderno sem dependências externas.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+from typing import Any
+import urllib.parse
+import webbrowser
+
+from . import __version__
+from .calculator import (
+    PRESETS_IMPRESSORA,
+    PRESETS_MARKETPLACE,
+    calcular_rentabilidade_completa,
+    precificar_produto_completo,
+    simular_cenarios,
+)
+from .database import Database, obter_diretorio_base_bundle
+from .ollama_agent import OllamaAgent
+from .research_engine import CATEGORIAS_RADAR, MATERIAIS_PADRAO, executar_garimpo_filamentos, executar_radar_produtos
+from .scheduler import AutomationManager
+from .security import RateLimiter, algoritmo_hash_ativo, tem_permissao
+from .studio_engine import (
+    DENSIDADE_MATERIAL,
+    PERFIS_MESA,
+    abrir_stl_no_fatiador,
+    analisar_malha,
+    detectar_fatiadores_instalados,
+    exportar_obj,
+    exportar_stl_ascii,
+    exportar_stl_binario,
+    gerar_peca_parametrica,
+    parse_malha,
+    transformar_malha,
+)
+from .updater import verificar_atualizacao
+
+STATIC_DIR = obter_diretorio_base_bundle() / "plataforma_3d" / "static"
+SESSION_COOKIE = "p3d_session"
+MAX_BODY_BYTES = 1_048_576  # 1 MB
+MAX_STUDIO_BODY_BYTES = 14_000_000  # 14 MB (base64 para STL/OBJ até ~10 MB)
+
+
+def obter_ip_local() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+class PlataformaContext:
+    def __init__(self, db_path: Path | None = None, backup_dir: Path | None = None, iniciar_agendador: bool = True) -> None:
+        self.started_at = datetime.now()
+        self.db = Database(db_path=db_path, backup_dir=backup_dir)
+        self.ollama = OllamaAgent(self.db)
+        self.scheduler = AutomationManager(self.db, self.ollama)
+        self.rate_api = RateLimiter(max_requests=240, window_seconds=60)
+        self.rate_login = RateLimiter(max_requests=15, window_seconds=60)
+        if iniciar_agendador:
+            self.scheduler.start()
+
+    def close(self) -> None:
+        self.scheduler.stop()
+
+
+def criar_handler(ctx: PlataformaContext):
+    class PlatformHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            pass
+
+        def _client_ip(self) -> str:
+            return str(self.client_address[0]) if self.client_address else "unknown"
+
+        def _add_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
+            )
+
+        def _send_json(self, payload: dict, status: int = 200, extra_headers: list[tuple[str, str]] | None = None) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self._add_security_headers()
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_static(self, rel_path: str) -> None:
+            clean = rel_path.lstrip("/") or "index.html"
+            if ".." in clean or "\\" in clean:
+                self._send_json({"erro": "Caminho inválido."}, status=400)
+                return
+            target = (STATIC_DIR / clean).resolve()
+            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                target = STATIC_DIR / "index.html"
+            ctype, _ = mimetypes.guess_type(str(target))
+            raw = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8" if (ctype or "").startswith("text/") or ctype == "application/javascript" else (ctype or "application/octet-stream"))
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-cache")
+            self._add_security_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length > max_bytes:
+                raise ValueError(f"Corpo da requisição excede o limite máximo ({max_bytes // (1024 * 1024)} MB).")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON inválido: objeto esperado.")
+            return data
+
+        def _get_cookie_token(self) -> str:
+            raw = self.headers.get("Cookie", "")
+            if not raw:
+                return ""
+            c = SimpleCookie()
+            c.load(raw)
+            morsel = c.get(SESSION_COOKIE)
+            return morsel.value if morsel else ""
+
+        def _sessao_atual(self) -> dict | None:
+            return ctx.db.obter_sessao(self._get_cookie_token())
+
+        def _exigir_auth(self, permissao: str | None = None, verificar_csrf: bool = False) -> dict | None:
+            sess = self._sessao_atual()
+            if not sess:
+                self._send_json({"erro": "Autenticação necessária."}, status=401)
+                return None
+            if verificar_csrf:
+                hdr = self.headers.get("X-CSRF-Token", "").strip()
+                if not hdr or hdr != sess["csrf_token"]:
+                    self._send_json({"erro": "Token CSRF inválido ou ausente."}, status=403)
+                    return None
+            if permissao and not tem_permissao(sess["usuario"]["papel"], permissao):
+                ctx.db.registrar_auditoria(
+                    sess["usuario"]["id"], sess["usuario"]["username"], "acesso_negado",
+                    permissao, self._client_ip(), f"Rota {self.path}",
+                )
+                self._send_json({"erro": "Sem permissão para esta ação."}, status=403)
+                return None
+            return sess
+
+        def _cookie_header(self, token: str, limpar: bool = False) -> list[tuple[str, str]]:
+            if limpar:
+                return [("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")]
+            return [("Set-Cookie", f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400")]
+
+        def do_GET(self) -> None:
+            ip = self._client_ip()
+            if not ctx.rate_api.permitir(ip):
+                self._send_json({"erro": "Muitas requisições. Aguarde alguns segundos."}, status=429)
+                return
+
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if not path.startswith("/api/"):
+                self._send_static(path)
+                return
+
+            try:
+                if path == "/api/auth/setup-status":
+                    self._send_json({
+                        "precisa_setup": ctx.db.contar_usuarios() == 0,
+                        "versao": __version__,
+                        "hash_algoritmo": algoritmo_hash_ativo(),
+                    })
+                    return
+
+                if path == "/api/auth/me":
+                    sess = self._sessao_atual()
+                    if not sess:
+                        self._send_json({"autenticado": False, "precisa_setup": ctx.db.contar_usuarios() == 0})
+                        return
+                    from .security import PERMISSOES_POR_PAPEL
+                    self._send_json({
+                        "autenticado": True,
+                        "usuario": sess["usuario"],
+                        "csrf_token": sess["csrf_token"],
+                        "permissoes": sorted(PERMISSOES_POR_PAPEL.get(sess["usuario"]["papel"], set())),
+                    })
+                    return
+
+                if path == "/api/dashboard":
+                    sess = self._exigir_auth("dashboard.ver")
+                    if not sess:
+                        return
+                    resumo = ctx.db.resumo_dashboard(sess["usuario"]["id"])
+                    resumo["indicadores"] = ctx.scheduler.indicadores_cache
+                    resumo["ollama"] = ctx.ollama.verificar_status()
+                    self._send_json(resumo)
+                    return
+
+                if path == "/api/calc/meta":
+                    sess = self._exigir_auth("calculadora.usar")
+                    if not sess:
+                        return
+                    self._send_json({
+                        "presets": PRESETS_MARKETPLACE,
+                        "impressoras": PRESETS_IMPRESSORA,
+                        "indicadores": ctx.scheduler.indicadores_cache,
+                        "configs": ctx.db.get_all_configs(),
+                    })
+                    return
+
+                if path == "/api/produtos":
+                    sess = self._exigir_auth("produtos.ver")
+                    if not sess:
+                        return
+                    self._send_json({"produtos": ctx.db.listar_produtos()})
+                    return
+
+                # ---- Estúdio 3D (GET) ----
+                if path == "/api/estudio/meta":
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    self._send_json({
+                        "mesas": PERFIS_MESA,
+                        "materiais": DENSIDADE_MATERIAL,
+                        "modelos": ctx.db.listar_modelos_estudio(),
+                        "fatiadores": detectar_fatiadores_instalados(),
+                        "ollama": ctx.ollama.verificar_status(),
+                    })
+                    return
+
+                if path == "/api/sistema/atualizacoes":
+                    sess = self._exigir_auth("servidor.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json(verificar_atualizacao(ctx.db))
+                    return
+
+                if path.startswith("/api/estudio/modelos/") and path.endswith("/download"):
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    mid = int(path.split("/")[-2])
+                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid)
+                    fmt = (qs.get("formato") or ["stl_bin"])[0].lower()
+                    tris, _ = parse_malha(meta["arquivo_nome"], raw_bytes)
+                    if fmt == "obj":
+                        out_bytes = exportar_obj(tris, meta["nome"])
+                        ext = "obj"
+                    elif fmt == "stl_ascii":
+                        out_bytes = exportar_stl_ascii(tris, meta["nome"])
+                        ext = "stl"
+                    else:
+                        out_bytes = exportar_stl_binario(tris, meta["nome"])
+                        ext = "stl"
+                    slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in meta["nome"])[:40] or "modelo"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="{slug}.{ext}"')
+                    self.send_header("Content-Length", str(len(out_bytes)))
+                    self._add_security_headers()
+                    self.end_headers()
+                    self.wfile.write(out_bytes)
+                    return
+
+                if path.startswith("/api/estudio/modelos/"):
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    mid = int(path.rsplit("/", 1)[-1])
+                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid)
+                    tris, _ = parse_malha(meta["arquivo_nome"], raw_bytes)
+                    imp = (qs.get("impressora") or [meta["impressora"]])[0]
+                    mat = (qs.get("material") or [meta["material"]])[0]
+                    infill = float((qs.get("infill") or ["20"])[0])
+                    camada = float((qs.get("camada") or ["0.20"])[0])
+                    suporte = (qs.get("suporte") or ["0"])[0] == "1"
+                    analise = analisar_malha(tris, impressora=imp, material=mat, infill_pct=infill, camada_mm=camada, usar_suporte=suporte)
+                    stl_b64 = base64.b64encode(exportar_stl_binario(tris, meta["nome"])).decode("ascii")
+                    self._send_json({"modelo": meta, "analise": analise, "stl_base64": stl_b64})
+                    return
+
+                if path == "/api/vendas":
+                    sess = self._exigir_auth("vendas.ver")
+                    if not sess:
+                        return
+                    self._send_json({"vendas": ctx.db.listar_vendas()})
+                    return
+
+                if path == "/api/filamentos":
+                    sess = self._exigir_auth("garimpo.ver")
+                    if not sess:
+                        return
+                    mat = (qs.get("material") or [""])[0]
+                    self._send_json({
+                        "materiais": MATERIAIS_PADRAO,
+                        "filamentos": ctx.db.listar_filamentos(tipo_material=mat),
+                    })
+                    return
+
+                if path == "/api/radar":
+                    sess = self._exigir_auth("radar.ver")
+                    if not sess:
+                        return
+                    cat = (qs.get("categoria") or [""])[0]
+                    self._send_json({
+                        "categorias": list(CATEGORIAS_RADAR.keys()),
+                        "oportunidades": ctx.db.listar_radar(categoria=cat),
+                    })
+                    return
+
+                if path == "/api/agente/status":
+                    sess = self._exigir_auth("agente.ver")
+                    if not sess:
+                        return
+                    self._send_json({
+                        "ollama": ctx.ollama.verificar_status(),
+                        "config": ctx.ollama.get_config(),
+                        "historico": ctx.db.listar_atividades_agente(limite=50),
+                        "relatorios": ctx.db.listar_relatorios(limite=20),
+                    })
+                    return
+
+                if path == "/api/agente/chat":
+                    sess = self._exigir_auth("agente.chat")
+                    if not sess:
+                        return
+                    self._send_json({"mensagens": ctx.db.listar_chat(sess["usuario"]["id"])})
+                    return
+
+                if path == "/api/relatorios":
+                    sess = self._exigir_auth("relatorios.ver")
+                    if not sess:
+                        return
+                    self._send_json({"relatorios": ctx.db.listar_relatorios()})
+                    return
+
+                if path == "/api/notificacoes":
+                    sess = self._exigir_auth("notificacoes.ver")
+                    if not sess:
+                        return
+                    cat = (qs.get("categoria") or [""])[0]
+                    prio = (qs.get("prioridade") or [""])[0]
+                    nao_lidas = (qs.get("nao_lidas") or ["0"])[0] == "1"
+                    self._send_json({
+                        "notificacoes": ctx.db.listar_notificacoes(
+                            sess["usuario"]["id"], categoria=cat, prioridade=prio, apenas_nao_lidas=nao_lidas
+                        )
+                    })
+                    return
+
+                if path == "/api/automacoes":
+                    sess = self._exigir_auth("automacoes.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json({"automacoes": ctx.db.listar_automacoes()})
+                    return
+
+                if path == "/api/backups":
+                    sess = self._exigir_auth("backup.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json({"backups": ctx.db.listar_backups()})
+                    return
+
+                if path == "/api/usuarios":
+                    sess = self._exigir_auth("usuarios.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json({"usuarios": ctx.db.listar_usuarios()})
+                    return
+
+                if path == "/api/auditoria":
+                    sess = self._exigir_auth("auditoria.ver")
+                    if not sess:
+                        return
+                    self._send_json({"logs": ctx.db.listar_auditoria(limite=100)})
+                    return
+
+                if path == "/api/config":
+                    sess = self._exigir_auth("servidor.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json({"configs": ctx.db.get_all_configs()})
+                    return
+
+                if path == "/api/servidor/status":
+                    sess = self._exigir_auth("servidor.gerenciar")
+                    if not sess:
+                        return
+                    db_size = ctx.db.db_path.stat().st_size if ctx.db.db_path.exists() else 0
+                    uptime_seg = int((datetime.now() - ctx.started_at).total_seconds())
+                    self._send_json({
+                        "versao": __version__,
+                        "lan_ip": obter_ip_local(),
+                        "iniciado_em": ctx.started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                        "uptime_segundos": uptime_seg,
+                        "banco_caminho": str(ctx.db.db_path),
+                        "dados_dir": str(ctx.db.db_path.parent),
+                        "backups_dir": str(ctx.db.backup_dir),
+                        "modelos_dir": str(ctx.db.pasta_modelos_3d()),
+                        "banco_tamanho_kb": round(db_size / 1024.0, 1),
+                        "hash_algoritmo": algoritmo_hash_ativo(),
+                        "ollama": ctx.ollama.verificar_status(),
+                        "backups_qtd": len(ctx.db.listar_backups()),
+                    })
+                    return
+
+                self._send_json({"erro": "Rota não encontrada."}, status=404)
+            except Exception as exc:
+                self._send_json({"erro": str(exc)}, status=500)
+
+        def do_POST(self) -> None:
+            self._handle_mutation("POST")
+
+        def do_PUT(self) -> None:
+            self._handle_mutation("PUT")
+
+        def do_DELETE(self) -> None:
+            self._handle_mutation("DELETE")
+
+        def _handle_mutation(self, method: str) -> None:
+            ip = self._client_ip()
+            if not ctx.rate_api.permitir(ip):
+                self._send_json({"erro": "Muitas requisições. Aguarde alguns segundos."}, status=429)
+                return
+
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            try:
+                max_b = MAX_STUDIO_BODY_BYTES if path.startswith("/api/estudio/") else MAX_BODY_BYTES
+                body = self._read_json(max_bytes=max_b) if method in ("POST", "PUT") else {}
+
+                # ---- Setup inicial do primeiro ADMINISTRADOR (apenas quando 0 usuários) ----
+                if path == "/api/auth/setup-admin" and method == "POST":
+                    if ctx.db.contar_usuarios() > 0:
+                        self._send_json({"erro": "O administrador inicial já foi configurado."}, status=403)
+                        return
+                    user = ctx.db.criar_usuario(
+                        body.get("username", ""),
+                        body.get("email", ""),
+                        body.get("nome_completo", ""),
+                        body.get("senha", ""),
+                        papel="ADMINISTRADOR",
+                    )
+                    ctx.db.registrar_auditoria(user["id"], user["username"], "setup_admin", "usuarios", ip, "Primeiro administrador criado")
+                    auth = ctx.db.autenticar(user["username"], body.get("senha", ""), ip=ip, user_agent=self.headers.get("User-Agent", ""))
+                    self._send_json(
+                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"]},
+                        extra_headers=self._cookie_header(auth["token"]),
+                    )
+                    return
+
+                # ---- Login ----
+                if path == "/api/auth/login" and method == "POST":
+                    if not ctx.rate_login.permitir(f"login:{ip}"):
+                        self._send_json({"erro": "Muitas tentativas de login deste IP. Aguarde 1 minuto."}, status=429)
+                        return
+                    auth = ctx.db.autenticar(
+                        body.get("login", ""),
+                        body.get("senha", ""),
+                        ip=ip,
+                        user_agent=self.headers.get("User-Agent", ""),
+                    )
+                    self._send_json(
+                        {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"]},
+                        extra_headers=self._cookie_header(auth["token"]),
+                    )
+                    return
+
+                # ---- Logout ----
+                if path == "/api/auth/logout" and method == "POST":
+                    sess = self._sessao_atual()
+                    if sess:
+                        ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "logout", "auth", ip, "")
+                    ctx.db.encerrar_sessao(self._get_cookie_token())
+                    self._send_json({"ok": True}, extra_headers=self._cookie_header("", limpar=True))
+                    return
+
+                # ---- Trocar própria senha ----
+                if path == "/api/auth/change-password" and method == "POST":
+                    sess = self._exigir_auth(verificar_csrf=True)
+                    if not sess:
+                        return
+                    nova = str(body.get("nova_senha", ""))
+                    ctx.db.atualizar_usuario(sess["usuario"]["id"], nova_senha=nova, precisa_trocar_senha=False)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "alterar_senha", "auth", ip, "Senha atualizada pelo próprio usuário")
+                    self._send_json({"ok": True}, extra_headers=self._cookie_header("", limpar=True))
+                    return
+
+                # ---- Calculadora ----
+                if path == "/api/calc/calcular" and method == "POST":
+                    sess = self._exigir_auth("calculadora.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = calcular_rentabilidade_completa(body, ctx.scheduler.indicadores_cache)
+                    self._send_json({"resultado": res})
+                    return
+
+                if path == "/api/calc/precificar" and method == "POST":
+                    sess = self._exigir_auth("calculadora.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    rel = precificar_produto_completo(body, ctx.scheduler.indicadores_cache)
+                    self._send_json({"precificacao": rel})
+                    return
+
+                if path == "/api/calc/simular" and method == "POST":
+                    sess = self._exigir_auth("calculadora.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    precos_kg = [float(x) for x in body.get("precos_kg", [75, 95, 115])]
+                    precos_v = [float(x) for x in body.get("precos_venda", [29.90, 39.90, 49.90])]
+                    cen = simular_cenarios(body.get("params", {}), precos_kg, precos_v, ctx.scheduler.indicadores_cache)
+                    self._send_json({"cenarios": cen})
+                    return
+
+                # ---- Estúdio 3D (POST / DELETE) ----
+                if path == "/api/estudio/upload" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    nome_arq = str(body.get("nome_arquivo") or "modelo.stl")
+                    b64 = str(body.get("conteudo_base64") or "")
+                    if not b64:
+                        raise ValueError("Nenhum arquivo enviado.")
+                    raw = base64.b64decode(b64)
+                    tris, fmt = parse_malha(nome_arq, raw)
+                    tris = transformar_malha(tris, centralizar_mesa=True)
+                    analise = analisar_malha(
+                        tris,
+                        impressora=str(body.get("impressora", "anycubic_kobra_x")),
+                        material=str(body.get("material", "PLA")),
+                        infill_pct=float(body.get("infill_pct", 20)),
+                        camada_mm=float(body.get("camada_mm", 0.20)),
+                        paredes=int(body.get("paredes", 2)),
+                        usar_suporte=bool(body.get("usar_suporte", False)),
+                    )
+                    stl_b64 = base64.b64encode(exportar_stl_binario(tris, nome_arq)).decode("ascii")
+                    self._send_json({"ok": True, "formato_origem": fmt, "analise": analise, "stl_base64": stl_b64})
+                    return
+
+                if path == "/api/estudio/gerar" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    tris, nome_gerado = gerar_peca_parametrica(str(body.get("tipo", "organizador")), body)
+                    analise = analisar_malha(
+                        tris,
+                        impressora=str(body.get("impressora", "anycubic_kobra_x")),
+                        material=str(body.get("material", "PLA")),
+                        infill_pct=float(body.get("infill_pct", 20)),
+                        camada_mm=float(body.get("camada_mm", 0.20)),
+                        paredes=int(body.get("paredes", 2)),
+                        usar_suporte=bool(body.get("usar_suporte", False)),
+                    )
+                    stl_b64 = base64.b64encode(exportar_stl_binario(tris, nome_gerado)).decode("ascii")
+                    self._send_json({"ok": True, "nome": nome_gerado, "analise": analise, "stl_base64": stl_b64})
+                    return
+
+                if path == "/api/estudio/transformar" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    b64 = str(body.get("stl_base64") or "")
+                    if not b64:
+                        raise ValueError("Carregue ou gere um modelo 3D primeiro.")
+                    tris, _ = parse_malha("modelo.stl", base64.b64decode(b64))
+                    tris = transformar_malha(
+                        tris,
+                        escala_x=float(body.get("escala_x", 1.0)),
+                        escala_y=float(body.get("escala_y", 1.0)),
+                        escala_z=float(body.get("escala_z", 1.0)),
+                        rot_x_deg=float(body.get("rot_x_deg", 0.0)),
+                        rot_y_deg=float(body.get("rot_y_deg", 0.0)),
+                        rot_z_deg=float(body.get("rot_z_deg", 0.0)),
+                        espelhar_x=bool(body.get("espelhar_x", False)),
+                        centralizar_mesa=bool(body.get("centralizar_mesa", True)),
+                    )
+                    analise = analisar_malha(
+                        tris,
+                        impressora=str(body.get("impressora", "anycubic_kobra_x")),
+                        material=str(body.get("material", "PLA")),
+                        infill_pct=float(body.get("infill_pct", 20)),
+                        camada_mm=float(body.get("camada_mm", 0.20)),
+                        paredes=int(body.get("paredes", 2)),
+                        usar_suporte=bool(body.get("usar_suporte", False)),
+                    )
+                    stl_b64 = base64.b64encode(exportar_stl_binario(tris, "editado")).decode("ascii")
+                    self._send_json({"ok": True, "analise": analise, "stl_base64": stl_b64})
+                    return
+
+                if path == "/api/estudio/converter" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    b64 = str(body.get("stl_base64") or "")
+                    if not b64:
+                        raise ValueError("Nenhum modelo carregado para converter.")
+                    nome = str(body.get("nome") or "modelo_3d")
+                    fmt = str(body.get("formato_destino") or "stl_bin").lower()
+                    tris, _ = parse_malha("modelo.stl", base64.b64decode(b64))
+                    if fmt == "obj":
+                        out_bytes = exportar_obj(tris, nome)
+                        ext = "obj"
+                    elif fmt == "stl_ascii":
+                        out_bytes = exportar_stl_ascii(tris, nome)
+                        ext = "stl"
+                    else:
+                        out_bytes = exportar_stl_binario(tris, nome)
+                        ext = "stl"
+                    slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in nome)[:40] or "modelo_3d"
+                    self._send_json({
+                        "ok": True,
+                        "nome_arquivo": f"{slug}.{ext}",
+                        "formato": fmt,
+                        "tamanho_bytes": len(out_bytes),
+                        "conteudo_base64": base64.b64encode(out_bytes).decode("ascii"),
+                    })
+                    return
+
+                if path == "/api/estudio/salvar" and method == "POST":
+                    sess = self._exigir_auth("estudio.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    b64 = str(body.get("stl_base64") or "")
+                    if not b64:
+                        raise ValueError("Carregue ou gere um modelo antes de salvar.")
+                    nome = str(body.get("nome") or "Modelo 3D").strip()
+                    categoria = str(body.get("categoria") or "Personalizado").strip()
+                    raw = base64.b64decode(b64)
+                    tris, _ = parse_malha("modelo.stl", raw)
+                    analise = analisar_malha(
+                        tris,
+                        impressora=str(body.get("impressora", "anycubic_kobra_x")),
+                        material=str(body.get("material", "PLA")),
+                        infill_pct=float(body.get("infill_pct", 20)),
+                        camada_mm=float(body.get("camada_mm", 0.20)),
+                        paredes=int(body.get("paredes", 2)),
+                        usar_suporte=bool(body.get("usar_suporte", False)),
+                    )
+                    salvo = ctx.db.salvar_modelo_estudio(
+                        usuario_id=sess["usuario"]["id"],
+                        nome=nome,
+                        categoria=categoria,
+                        formato="stl",
+                        conteudo_bytes=exportar_stl_binario(tris, nome),
+                        analise=analise,
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "salvar_modelo_estudio", "estudio_3d", ip, f"ID {salvo['id']} - {salvo['nome']}",
+                    )
+                    self._send_json({"ok": True, "modelo": salvo, "modelos": ctx.db.listar_modelos_estudio()})
+                    return
+
+                if path.startswith("/api/estudio/modelos/") and method == "DELETE":
+                    sess = self._exigir_auth("estudio.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    mid = int(path.rsplit("/", 1)[-1])
+                    ctx.db.excluir_modelo_estudio(mid)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "excluir_modelo_estudio", "estudio_3d", ip, f"ID {mid}",
+                    )
+                    self._send_json({"ok": True, "modelos": ctx.db.listar_modelos_estudio()})
+                    return
+
+                if path == "/api/estudio/abrir-fatiador" and method == "POST":
+                    sess = self._exigir_auth("estudio.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    b64 = str(body.get("stl_base64") or "")
+                    if not b64:
+                        raise ValueError("Carregue ou gere uma peça antes de enviar ao fatiador.")
+                    fid = str(body.get("fatiador_id") or "")
+                    nome = str(body.get("nome") or "peca_3d")
+                    res = abrir_stl_no_fatiador(fid, base64.b64decode(b64), nome, ctx.db.pasta_modelos_3d() / "export_fatiador")
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "abrir_fatiador", "estudio_3d", ip, f"{res['fatiador']} -> {nome}",
+                    )
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/sistema/preparar-atualizacao" and method == "POST":
+                    sess = self._exigir_auth("servidor.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    bkp = ctx.db.criar_backup(f"pre_update_v{__version__}")
+                    info = verificar_atualizacao(ctx.db)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "preparar_atualizacao", "sistema", ip, f"Backup: {bkp['arquivo']}",
+                    )
+                    self._send_json({"ok": True, "backup": bkp, "atualizacao": info})
+                    return
+
+                if path == "/api/estudio/analisar-ia" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    analise = body.get("analise") or {}
+                    nome = str(body.get("nome") or "Peça 3D")
+                    pergunta = str(body.get("pergunta") or "Analise a preparação de impressão desta peça e dê recomendações práticas.")
+                    infill = float(body.get("infill_pct", 20))
+                    camada = float(body.get("camada_mm", 0.20))
+                    suporte = bool(body.get("usar_suporte", False))
+                    imp_id = str(analise.get("impressora", "anycubic_kobra_x"))
+                    imp_nome = PERFIS_MESA.get(imp_id, {}).get("nome", imp_id)
+                    resumo_tecnico = (
+                        f"Peça: {nome} | Impressora: {imp_nome} | Material: {analise.get('material', 'PLA')} | "
+                        f"Dimensões: {analise.get('dim_x_mm', 0)} × {analise.get('dim_y_mm', 0)} × {analise.get('dim_z_mm', 0)} mm | "
+                        f"Cabe na mesa: {'Sim' if analise.get('cabe_na_mesa', True) else 'NÃO (excede volume)'} | "
+                        f"Triângulos: {analise.get('triangulos', 0)} | Volume sólido: {analise.get('volume_solido_cm3', 0)} cm³ | "
+                        f"Peso estimado: {analise.get('peso_estimado_g', 0)} g | Tempo estimado: {analise.get('tempo_estimado_h', 0)} h | "
+                        f"Camada: {camada} mm | Infill: {infill}% | Suportes: {'Sim' if suporte else 'Não'}."
+                    )
+                    st = ctx.ollama.verificar_status()
+                    modelo = st["modelo_configurado"] or (st["modelos"][0]["name"] if st["modelos"] else "")
+                    usou_ollama = False
+                    if st["online"] and modelo:
+                        try:
+                            resposta = ctx.ollama.gerar_chat(
+                                system_prompt=(
+                                    "Você é especialista em impressão 3D FDM (Anycubic Kobra X e Creality Ender 3). "
+                                    "Responda em português com recomendações diretas de orientação, aderência, suportes, velocidade e economia de filamento."
+                                ),
+                                user_prompt=f"{resumo_tecnico}\n\nPedido do usuário: {pergunta}",
+                                modelo_override=modelo,
+                                max_tokens=450,
+                            )
+                            usou_ollama = True
+                        except Exception as exc:
+                            resposta = f"[Ollama indisponível: {exc}]\n\n"
+                    else:
+                        resposta = ""
+
+                    if not usou_ollama:
+                        dicas = []
+                        if not analise.get("cabe_na_mesa", True):
+                            dicas.append("⚠️ A peça excede o volume da mesa selecionada! Reduza a escala ou rotacione no Editor antes de fatiar.")
+                        if float(analise.get("dim_z_mm", 0)) > max(float(analise.get("dim_x_mm", 1)), float(analise.get("dim_y_mm", 1))) * 1.8:
+                            dicas.append("📐 Peça alta com base estreita: recomenda-se usar Brim (5–8 mm) para evitar descolamento.")
+                        if analise.get("material", "PLA") in ("PETG", "ABS"):
+                            dicas.append("🔥 Material técnico: use mesa aquecida adequada (PETG ~75°C / ABS ~100°C com câmara fechada) e reduza ventilação.")
+                        else:
+                            dicas.append("✅ Para PLA, bico ~205°C e mesa ~60°C com camada 0,20 mm oferecem ótimo equilíbrio entre qualidade e tempo.")
+                        if infill > 35:
+                            dicas.append(f"💡 Infill em {infill:.0f}% pode ser reduzido para 15–20% (padrão Gyroid) com 3 paredes para economizar filamento sem perder resistência.")
+                        resposta += (
+                            f"Diagnóstico técnico ({resumo_tecnico}):\n- " + "\n- ".join(dicas) +
+                            "\n\n(Ollama local está sem modelo baixado — baixe ex. 'llama3.2:3b' na Central do Agente IA para parecer completo de IA.)"
+                        )
+                    self._send_json({"ok": True, "usou_ollama": usou_ollama, "modelo": modelo if usou_ollama else "", "resposta": resposta})
+                    return
+
+                # ---- Produtos ----
+                if path == "/api/produtos" and method == "POST":
+                    sess = self._exigir_auth("produtos.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    prod = ctx.db.salvar_produto(body, usuario_id=sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "salvar_produto", "produtos", ip, f"ID {prod['id']} - {prod['nome']}")
+                    margem_min = float(ctx.db.get_config("margem_minima_alerta_pct", 20.0) or 20.0)
+                    if prod["preco_venda"] > 0 and prod["margem_pct"] < margem_min:
+                        ctx.db.criar_notificacao(
+                            "rentabilidade", "alta", f"Margem baixa em {prod['nome']}",
+                            f"Margem cadastrada de {prod['margem_pct']:.1f}% está abaixo do mínimo configurado ({margem_min:.1f}%).",
+                            "#produtos",
+                        )
+                    self._send_json({"ok": True, "produto": prod})
+                    return
+
+                if path.startswith("/api/produtos/") and method == "DELETE":
+                    sess = self._exigir_auth("produtos.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.rsplit("/", 1)[-1])
+                    ctx.db.excluir_produto(pid)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "excluir_produto", "produtos", ip, f"ID {pid}")
+                    self._send_json({"ok": True})
+                    return
+
+                # ---- Vendas ----
+                if path == "/api/vendas" and method == "POST":
+                    sess = self._exigir_auth("vendas.registrar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    v = ctx.db.registrar_venda(body, usuario_id=sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "registrar_venda", "vendas", ip, f"ID {v['id']} - {v['produto_nome']} x{v['quantidade']}")
+                    self._send_json({"ok": True, "venda": v})
+                    return
+
+                # ---- Garimpo de Filamentos ----
+                if path == "/api/filamentos/pesquisar" and method == "POST":
+                    sess = self._exigir_auth("garimpo.executar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    mats = body.get("materiais") or ["PLA", "PETG", "ABS", "TPU"]
+                    res = executar_garimpo_filamentos(ctx.db, materiais=mats, usuario_id=sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "garimpo_filamentos", "filamentos", ip, f"Materiais: {mats}")
+                    self._send_json({"ok": True, "resultado": res})
+                    return
+
+                # ---- Radar de Produtos Vencedores ----
+                if path == "/api/radar/pesquisar" and method == "POST":
+                    sess = self._exigir_auth("radar.executar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    cats = body.get("categorias") or list(CATEGORIAS_RADAR.keys())[:4]
+                    res = executar_radar_produtos(ctx.db, ollama_agent=ctx.ollama, categorias=cats, usuario_id=sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "radar_produtos", "radar", ip, f"Categorias: {cats}")
+                    self._send_json({"ok": True, "resultado": res})
+                    return
+
+                # ---- Agente IA (Ollama) ----
+                if path == "/api/agente/config" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    u = sess["usuario"]["username"]
+                    for k in ("ollama_url", "ollama_modelo", "ollama_temperatura", "ollama_max_tokens", "ollama_timeout_seg"):
+                        if k in body:
+                            ctx.db.set_config(k, body[k], u)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], u, "configurar_ollama", "agente", ip, json.dumps({k: body.get(k) for k in ("ollama_url", "ollama_modelo")}))
+                    self._send_json({"ok": True, "ollama": ctx.ollama.verificar_status(), "config": ctx.ollama.get_config()})
+                    return
+
+                if path == "/api/agente/testar" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.ollama.testar_comunicacao(url_override=body.get("url"), modelo_override=body.get("modelo"))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/agente/baixar-modelo" and method == "POST":
+                    sess = self._exigir_auth("agente.configurar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    st = ctx.ollama.iniciar_download_modelo(body.get("modelo", ""), sess["usuario"]["username"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "baixar_modelo_ollama", "agente", ip, body.get("modelo", ""))
+                    self._send_json({"ok": True, "pull_status": st})
+                    return
+
+                if path == "/api/agente/decidir" and method == "POST":
+                    sess = self._exigir_auth("agente.aprovar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    item = ctx.db.decidir_recomendacao_agente(int(body["id"]), str(body["decisao"]), sess["usuario"]["username"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], f"recomendacao_{body['decisao']}", "agente", ip, f"ID {body['id']}")
+                    self._send_json({"ok": True, "item": item})
+                    return
+
+                if path == "/api/agente/chat" and method == "POST":
+                    sess = self._exigir_auth("agente.chat", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.ollama.chat_usuario(sess["usuario"], body.get("mensagem", ""))
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/relatorios/gerar" and method == "POST":
+                    sess = self._exigir_auth("relatorios.gerar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    tipo = str(body.get("tipo", "diario"))
+                    rel = ctx.ollama.analisar_operacao_e_gerar_relatorio(tipo=tipo, gerado_por=sess["usuario"]["username"])
+                    self._send_json({"ok": True, "relatorio": rel})
+                    return
+
+                # ---- Notificações ----
+                if path == "/api/notificacoes/ler" and method == "POST":
+                    sess = self._exigir_auth("notificacoes.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    nid = body.get("id")
+                    ctx.db.marcar_notificacao_lida(int(nid) if nid is not None else None, sess["usuario"]["id"])
+                    self._send_json({"ok": True})
+                    return
+
+                # ---- Automações ----
+                if path == "/api/automacoes" and method == "POST":
+                    sess = self._exigir_auth("automacoes.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    aut = ctx.db.atualizar_automacao(
+                        str(body["chave_tarefa"]),
+                        ativa=body.get("ativa"),
+                        intervalo_minutos=body.get("intervalo_minutos"),
+                    )
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "configurar_automacao", "automacoes", ip, str(body["chave_tarefa"]))
+                    self._send_json({"ok": True, "automacao": aut})
+                    return
+
+                if path == "/api/automacoes/executar" and method == "POST":
+                    sess = self._exigir_auth("automacoes.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    chave = str(body.get("chave_tarefa", ""))
+                    res = ctx.scheduler.executar_tarefa(chave, origem=sess["usuario"]["username"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "executar_automacao", "automacoes", ip, f"{chave}: {res.get('status')}")
+                    self._send_json(res)
+                    return
+
+                # ---- Backups ----
+                if path == "/api/backups" and method == "POST":
+                    sess = self._exigir_auth("backup.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    bkp = ctx.db.criar_backup("manual")
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_backup", "backup", ip, bkp["arquivo"])
+                    self._send_json({"ok": True, "backup": bkp, "backups": ctx.db.listar_backups()})
+                    return
+
+                if path == "/api/backups/restaurar" and method == "POST":
+                    sess = self._exigir_auth("backup.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.db.restaurar_backup(str(body.get("arquivo", "")))
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "restaurar_backup", "backup", ip, res["restaurado"])
+                    self._send_json({"ok": True, **res})
+                    return
+
+                # ---- Configurações gerais ----
+                if path == "/api/config" and method == "POST":
+                    sess = self._exigir_auth("servidor.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    u = sess["usuario"]["username"]
+                    permitidas = {
+                        "preco_ref_pla_kg", "preco_ref_petg_kg", "preco_ref_abs_kg", "preco_ref_tpu_kg",
+                        "margem_minima_alerta_pct", "tarifa_base_kwh", "mao_de_obra_hora",
+                        "imposto_padrao_pct", "embalagem_padrao", "depreciacao_padrao",
+                        "manutencao_padrao", "perdas_padrao", "backups_retencao",
+                    }
+                    for k, v in body.items():
+                        if k in permitidas:
+                            ctx.db.set_config(k, v, u)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], u, "atualizar_config", "configuracoes", ip, ",".join(k for k in body if k in permitidas))
+                    self._send_json({"ok": True, "configs": ctx.db.get_all_configs()})
+                    return
+
+                # ---- Usuários (Admin) ----
+                if path == "/api/usuarios" and method == "POST":
+                    sess = self._exigir_auth("usuarios.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    u = ctx.db.criar_usuario(
+                        body.get("username", ""),
+                        body.get("email", ""),
+                        body.get("nome_completo", ""),
+                        body.get("senha", ""),
+                        papel=body.get("papel", "OPERADOR"),
+                        precisa_trocar_senha=bool(body.get("precisa_trocar_senha", False)),
+                    )
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_usuario", "usuarios", ip, f"{u['username']} ({u['papel']})")
+                    self._send_json({"ok": True, "usuario": u})
+                    return
+
+                if path.startswith("/api/usuarios/") and method == "PUT":
+                    sess = self._exigir_auth("usuarios.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    uid = int(path.rsplit("/", 1)[-1])
+                    u = ctx.db.atualizar_usuario(
+                        uid,
+                        nome_completo=body.get("nome_completo"),
+                        email=body.get("email"),
+                        papel=body.get("papel"),
+                        ativo=body.get("ativo"),
+                        nova_senha=body.get("nova_senha"),
+                        desbloquear=bool(body.get("desbloquear", False)),
+                        precisa_trocar_senha=body.get("precisa_trocar_senha"),
+                    )
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "atualizar_usuario", "usuarios", ip, f"ID {uid} ({u['username']})")
+                    self._send_json({"ok": True, "usuario": u})
+                    return
+
+                self._send_json({"erro": "Rota não encontrada."}, status=404)
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._send_json({"erro": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"erro": f"Erro interno: {exc}"}, status=500)
+
+    return PlatformHandler
+
+
+def iniciar_servidor(host: str = "0.0.0.0", porta: int = 8080, abrir_navegador: bool = True) -> None:
+    ctx = PlataformaContext()
+    server = ThreadingHTTPServer((host, porta), criar_handler(ctx))
+    lan_ip = obter_ip_local()
+    url_local = f"http://127.0.0.1:{porta}"
+    url_lan = f"http://{lan_ip}:{porta}"
+
+    print("\n============================================================")
+    print(f"  PLATAFORMA 3D INTELIGENTE v{__version__} (SERVIDOR LOCAL + IA)")
+    print("============================================================")
+    print(f"  Acesso neste computador:  {url_local}")
+    print(f"  Acesso na rede local:     {url_lan}")
+    print(f"  Banco de dados SQLite:    {ctx.db.db_path}")
+    print(f"  Hash de senhas:           {algoritmo_hash_ativo()}")
+    st_ol = ctx.ollama.verificar_status()
+    print(f"  Ollama ({st_ol['url']}): {'ONLINE' if st_ol['online'] else 'OFFLINE'} ({len(st_ol['modelos'])} modelo(s))")
+    print("  Pressione Ctrl+C para encerrar com segurança.")
+    print("============================================================\n")
+
+    if abrir_navegador:
+        webbrowser.open(url_local)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nEncerrando servidor com segurança...")
+    finally:
+        ctx.close()
+        server.server_close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Plataforma Inteligente de Impressão 3D com Ollama")
+    parser.add_argument("--host", default=os.environ.get("P3D_HOST", "0.0.0.0"), help="Endereço bind (padrão: 0.0.0.0 para LAN).")
+    parser.add_argument("--porta", type=int, default=int(os.environ.get("P3D_PORT", "8080")), help="Porta HTTP (padrão: 8080).")
+    parser.add_argument("--no-browser", action="store_true", help="Não abre o navegador ao iniciar.")
+    parser.add_argument("--portatil", action="store_true", help="Armazena dados em dados_portatil ao lado do executável.")
+    args = parser.parse_args(argv)
+    iniciar_servidor(host=args.host, porta=args.porta, abrir_navegador=not args.no_browser)
