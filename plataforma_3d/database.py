@@ -445,6 +445,36 @@ class Database:
                     recebido_em TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS recon3d_projetos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                    username TEXT NOT NULL DEFAULT '',
+                    nome TEXT NOT NULL,
+                    modo_uso TEXT NOT NULL DEFAULT 'visual',
+                    observacoes TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'rascunho',
+                    progresso_pct INTEGER NOT NULL DEFAULT 0,
+                    etapa_atual TEXT DEFAULT 'Aguardando envio de imagens ou vídeo',
+                    erro_msg TEXT DEFAULT '',
+                    arquivos_json TEXT NOT NULL DEFAULT '[]',
+                    medidas_json TEXT NOT NULL DEFAULT '{}',
+                    analise_json TEXT NOT NULL DEFAULT '{}',
+                    modelo_stl_arquivo TEXT DEFAULT '',
+                    modelo_original_stl TEXT DEFAULT '',
+                    arquivo_3mf TEXT DEFAULT '',
+                    validacao_3mf_json TEXT NOT NULL DEFAULT '{}',
+                    qualidade TEXT DEFAULT '',
+                    problemas_json TEXT NOT NULL DEFAULT '[]',
+                    simulacao_params_json TEXT NOT NULL DEFAULT '{}',
+                    simulacao_json TEXT NOT NULL DEFAULT '{}',
+                    historico_edicoes_json TEXT NOT NULL DEFAULT '[]',
+                    aprovado_por TEXT DEFAULT '',
+                    aprovado_em TEXT DEFAULT '',
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_recon3d_user ON recon3d_projetos(usuario_id, id DESC);
+
                 CREATE TABLE IF NOT EXISTS configuracoes (
                     chave TEXT PRIMARY KEY,
                     valor_json TEXT NOT NULL,
@@ -1760,6 +1790,120 @@ class Database:
                 """,
                 (tx, usuario_id, sanitizar_texto(tipo, 60), recurso_id, sanitizar_texto(criado_em_cliente, 40), self._now()),
             )
+
+    # ------------------------------------------------------------------
+    # Projetos de Reconstrução 3D por Imagens / Vídeos (Estúdio 3D)
+    # ------------------------------------------------------------------
+    def pasta_recon3d_projeto(self, projeto_id: int) -> Path:
+        pasta = self.db_path.parent / "recon3d_projetos" / f"proj_{int(projeto_id)}"
+        pasta.mkdir(parents=True, exist_ok=True)
+        return pasta
+
+    @staticmethod
+    def _deserializar_recon3d(row_dict: dict) -> dict:
+        d = dict(row_dict)
+        mapa = (
+            ("arquivos_json", "arquivos", []),
+            ("medidas_json", "medidas", {}),
+            ("analise_json", "analise", {}),
+            ("validacao_3mf_json", "validacao_3mf", {}),
+            ("problemas_json", "problemas", []),
+            ("simulacao_params_json", "simulacao_params", {}),
+            ("simulacao_json", "simulacao", {}),
+            ("historico_edicoes_json", "historico_edicoes", []),
+        )
+        for src, dst, pad in mapa:
+            try:
+                d[dst] = json.loads(d.get(src) or json.dumps(pad))
+            except json.JSONDecodeError:
+                d[dst] = pad
+        return d
+
+    def criar_recon3d_projeto(
+        self,
+        usuario_id: int,
+        username: str,
+        nome: str,
+        *,
+        modo_uso: str = "visual",
+        observacoes: str = "",
+        medidas: dict | None = None,
+    ) -> dict:
+        nome_limpo = sanitizar_texto(nome or "Objeto Reconstruído 3D", 120) or "Objeto Reconstruído 3D"
+        modo = str(modo_uso or "visual").lower()
+        if modo not in ("visual", "funcional", "reposicao", "parcial", "modificado"):
+            modo = "visual"
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO recon3d_projetos (
+                    usuario_id, username, nome, modo_uso, observacoes,
+                    medidas_json, criado_em, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    usuario_id,
+                    sanitizar_texto(username, 60),
+                    nome_limpo,
+                    modo,
+                    sanitizar_texto(observacoes, 1000),
+                    json.dumps(medidas or {}, ensure_ascii=False),
+                    agora,
+                    agora,
+                ),
+            )
+            row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (cur.lastrowid,)).fetchone()
+        self.pasta_recon3d_projeto(int(row["id"]))
+        return self._deserializar_recon3d(dict(row))
+
+    def obter_recon3d_projeto(self, projeto_id: int) -> dict:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (int(projeto_id),)).fetchone()
+        if not row:
+            raise ValueError("Projeto de reconstrução 3D não encontrado.")
+        return self._deserializar_recon3d(dict(row))
+
+    def listar_recon3d_projetos(self, *, apenas_usuario_id: int | None = None, limite: int = 50) -> list[dict]:
+        with self.connect() as conn:
+            if apenas_usuario_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM recon3d_projetos WHERE usuario_id = ? ORDER BY id DESC LIMIT ?",
+                    (apenas_usuario_id, limite),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM recon3d_projetos ORDER BY id DESC LIMIT ?",
+                    (limite,),
+                ).fetchall()
+        return [self._deserializar_recon3d(dict(r)) for r in rows]
+
+    def atualizar_recon3d_projeto(self, projeto_id: int, **campos: Any) -> dict:
+        permitidos = {
+            "nome", "modo_uso", "observacoes", "status", "progresso_pct", "etapa_atual",
+            "erro_msg", "arquivos_json", "medidas_json", "analise_json",
+            "modelo_stl_arquivo", "modelo_original_stl", "arquivo_3mf", "validacao_3mf_json",
+            "qualidade", "problemas_json", "simulacao_params_json", "simulacao_json",
+            "historico_edicoes_json", "aprovado_por", "aprovado_em",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in campos.items():
+            if k not in permitidos:
+                continue
+            if k.endswith("_json") and not isinstance(v, str):
+                v = json.dumps(v, ensure_ascii=False)
+            sets.append(f"{k} = ?")
+            vals.append(v)
+        sets.append("atualizado_em = ?")
+        vals.append(self._now())
+        vals.append(int(projeto_id))
+        with self._write_lock, self.connect() as conn:
+            conn.execute(f"UPDATE recon3d_projetos SET {', '.join(sets)} WHERE id = ?", vals)
+            row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (int(projeto_id),)).fetchone()
+            if not row:
+                raise ValueError("Projeto de reconstrução 3D não encontrado.")
+        return self._deserializar_recon3d(dict(row))
 
     def salvar_relatorio(self, tipo: str, titulo: str, resumo: str, conteudo_md: str, gerado_por: str, modelo_ia: str = "") -> dict:
         with self._write_lock, self.connect() as conn:

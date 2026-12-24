@@ -1,10 +1,11 @@
-const CACHE_NAME = "plataforma-3d-v3.4.0";
+const CACHE_NAME = "plataforma-3d-v3.5.0";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./offline_sync.js",
   "./app.js",
+  "./recon3d.js",
   "./manifest.json"
 ];
 

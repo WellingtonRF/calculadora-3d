@@ -35,6 +35,18 @@ from .calculator import (
 )
 from .database import Database, obter_diretorio_base_bundle
 from .ollama_agent import OllamaAgent, obter_perfil_ia
+from .recon3d_engine import (
+    ANGULOS_VALIDOS,
+    MAX_IMAGENS_PROJETO,
+    MAX_VIDEO_BYTES,
+    Recon3DManager,
+    decodificar_imagem_segura,
+    editar_modelo_por_comando,
+    extrair_quadros_video,
+    redimensionar_malha_mm,
+    simular_impressao_e_custos,
+    verificar_e_reparar_malha,
+)
 from .research_engine import CATEGORIAS_RADAR, MATERIAIS_PADRAO, executar_garimpo_filamentos, executar_radar_produtos
 from .scheduler import AutomationManager
 from .security import RateLimiter, algoritmo_hash_ativo, tem_permissao
@@ -44,19 +56,23 @@ from .studio_engine import (
     abrir_stl_no_fatiador,
     analisar_malha,
     detectar_fatiadores_instalados,
+    exportar_3mf,
     exportar_obj,
     exportar_stl_ascii,
     exportar_stl_binario,
     gerar_peca_parametrica,
     parse_malha,
+    parse_stl,
     transformar_malha,
+    validar_3mf,
 )
 from .updater import verificar_atualizacao
 
 STATIC_DIR = obter_diretorio_base_bundle() / "plataforma_3d" / "static"
 SESSION_COOKIE = "p3d_session"
 MAX_BODY_BYTES = 1_048_576  # 1 MB
-MAX_STUDIO_BODY_BYTES = 14_000_000  # 14 MB (base64 para STL/OBJ até ~10 MB)
+MAX_STUDIO_BODY_BYTES = 14_000_000  # 14 MB (base64 para STL/OBJ/3MF até ~10 MB)
+MAX_RECON_BODY_BYTES = 64_000_000  # 64 MB (base64 para vídeos MP4/MOV até ~45 MB ou múltiplas fotos)
 
 
 def obter_ip_local() -> str:
@@ -75,6 +91,7 @@ class PlataformaContext:
         self.started_at = datetime.now()
         self.db = Database(db_path=db_path, backup_dir=backup_dir)
         self.ollama = OllamaAgent(self.db)
+        self.recon3d = Recon3DManager(self.db, self.ollama)
         self.scheduler = AutomationManager(self.db, self.ollama)
         self.rate_api = RateLimiter(max_requests=240, window_seconds=60)
         self.rate_login = RateLimiter(max_requests=15, window_seconds=60)
@@ -331,7 +348,10 @@ def criar_handler(ctx: PlataformaContext):
                     meta, raw_bytes = ctx.db.obter_modelo_estudio(mid)
                     fmt = (qs.get("formato") or ["stl_bin"])[0].lower()
                     tris, _ = parse_malha(meta["arquivo_nome"], raw_bytes)
-                    if fmt == "obj":
+                    if fmt == "3mf":
+                        out_bytes = exportar_3mf(tris, meta["nome"], material=meta.get("material", "PLA"))
+                        ext = "3mf"
+                    elif fmt == "obj":
                         out_bytes = exportar_obj(tris, meta["nome"])
                         ext = "obj"
                     elif fmt == "stl_ascii":
@@ -348,6 +368,93 @@ def criar_handler(ctx: PlataformaContext):
                     self._add_security_headers()
                     self.end_headers()
                     self.wfile.write(out_bytes)
+                    return
+
+                # ---- IA Modelagem 3D por Imagens (GET) ----
+                if path == "/api/estudio/recon/projetos":
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    is_adm = sess["usuario"]["papel"] == "ADMINISTRADOR"
+                    projs = ctx.db.listar_recon3d_projetos(
+                        apenas_usuario_id=None if is_adm else sess["usuario"]["id"],
+                        limite=50,
+                    )
+                    self._send_json({"projetos": projs})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and "/arquivo/" in path:
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    partes = path.split("/")
+                    pid = int(partes[5])
+                    nome_arq = urllib.parse.unquote(partes[7])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão para acessar este projeto."}, status=403)
+                        return
+                    if "/" in nome_arq or "\\" in nome_arq or ".." in nome_arq:
+                        self._send_json({"erro": "Nome de arquivo inválido."}, status=400)
+                        return
+                    pasta = ctx.db.pasta_recon3d_projeto(pid).resolve()
+                    alvo = (pasta / nome_arq).resolve()
+                    if alvo.parent != pasta or not alvo.is_file():
+                        self._send_json({"erro": "Imagem não encontrada."}, status=404)
+                        return
+                    raw = alvo.read_bytes()
+                    ctype, _ = mimetypes.guess_type(str(alvo))
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype or "image/png")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self._add_security_headers()
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/download-3mf"):
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão para baixar este projeto."}, status=403)
+                        return
+                    if not proj.get("aprovado_em") or not proj.get("arquivo_3mf"):
+                        self._send_json({"erro": "Aprovação obrigatória pendente antes de baixar o arquivo 3MF."}, status=403)
+                        return
+                    pasta = ctx.db.pasta_recon3d_projeto(pid).resolve()
+                    alvo = (pasta / proj["arquivo_3mf"]).resolve()
+                    if alvo.parent != pasta or not alvo.is_file():
+                        self._send_json({"erro": "Arquivo 3MF não encontrado no servidor."}, status=404)
+                        return
+                    raw = alvo.read_bytes()
+                    slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in proj["nome"])[:40] or f"modelo_{pid}"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "model/3mf")
+                    self.send_header("Content-Disposition", f'attachment; filename="{slug}.3mf"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self._add_security_headers()
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/"):
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão para visualizar este projeto."}, status=403)
+                        return
+                    stl_b64 = ""
+                    if proj.get("modelo_stl_arquivo"):
+                        arq_stl = ctx.db.pasta_recon3d_projeto(pid) / proj["modelo_stl_arquivo"]
+                        if arq_stl.is_file():
+                            stl_b64 = base64.b64encode(arq_stl.read_bytes()).decode("ascii")
+                    self._send_json({"projeto": proj, "stl_base64": stl_b64})
                     return
 
                 if path.startswith("/api/estudio/modelos/"):
@@ -558,7 +665,10 @@ def criar_handler(ctx: PlataformaContext):
             path = parsed.path
 
             try:
-                max_b = MAX_STUDIO_BODY_BYTES if path.startswith("/api/estudio/") else MAX_BODY_BYTES
+                max_b = (
+                    MAX_RECON_BODY_BYTES if path.startswith("/api/estudio/recon/")
+                    else (MAX_STUDIO_BODY_BYTES if path.startswith("/api/estudio/") else MAX_BODY_BYTES)
+                )
                 body = self._read_json(max_bytes=max_b) if method in ("POST", "PUT") else {}
 
                 # ---- Setup inicial do primeiro ADMINISTRADOR (apenas quando 0 usuários) ----
@@ -826,7 +936,10 @@ def criar_handler(ctx: PlataformaContext):
                     nome = str(body.get("nome") or "modelo_3d")
                     fmt = str(body.get("formato_destino") or "stl_bin").lower()
                     tris, _ = parse_malha("modelo.stl", base64.b64decode(b64))
-                    if fmt == "obj":
+                    if fmt == "3mf":
+                        out_bytes = exportar_3mf(tris, nome)
+                        ext = "3mf"
+                    elif fmt == "obj":
                         out_bytes = exportar_obj(tris, nome)
                         ext = "obj"
                     elif fmt == "stl_ascii":
@@ -921,6 +1034,301 @@ def criar_handler(ctx: PlataformaContext):
                         "preparar_atualizacao", "sistema", ip, f"Backup: {bkp['arquivo']}",
                     )
                     self._send_json({"ok": True, "backup": bkp, "atualizacao": info})
+                    return
+
+                # ---- IA Modelagem 3D por Imagens (POST) ----
+                if path == "/api/estudio/recon/projetos" and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    proj = ctx.db.criar_recon3d_projeto(
+                        sess["usuario"]["id"],
+                        sess["usuario"]["username"],
+                        body.get("nome", "Objeto Reconstruído 3D"),
+                        modo_uso=body.get("modo_uso", "visual"),
+                        observacoes=body.get("observacoes", ""),
+                        medidas=body.get("medidas") or {},
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "recon3d_criar", "estudio_recon", ip, f"Projeto #{proj['id']} - {proj['nome']}",
+                    )
+                    self._send_json({"ok": True, "projeto": proj})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/midia") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão para editar este projeto."}, status=403)
+                        return
+
+                    pasta = ctx.db.pasta_recon3d_projeto(pid)
+                    arquivos = list(proj["arquivos"])
+                    tipo_midia = str(body.get("tipo", "imagem")).lower()
+                    nome_orig = str(body.get("nome_arquivo", "midia.png"))
+                    b64 = str(body.get("conteudo_base64", ""))
+                    if not b64:
+                        raise ValueError("Conteúdo do arquivo vazio.")
+                    if "," in b64[:80]:
+                        b64 = b64.split(",", 1)[1]
+                    raw = base64.b64decode(b64)
+
+                    novos_itens: list[dict] = []
+                    if tipo_midia == "video" or nome_orig.lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mkv")):
+                        if len(raw) > MAX_VIDEO_BYTES:
+                            raise ValueError("Vídeo excede o limite de 45 MB.")
+                        ext = nome_orig.lower().rsplit(".", 1)[-1] if "." in nome_orig else "mp4"
+                        if ext not in ("mp4", "mov", "webm", "avi", "mkv"):
+                            ext = "mp4"
+                        vid_name = f"video_orig_{int(time.time())}.{ext}"
+                        vid_path = pasta / vid_name
+                        vid_path.write_bytes(raw)
+                        quadros = extrair_quadros_video(vid_path, pasta, max_quadros=8)
+                        novos_itens.extend(quadros)
+                    else:
+                        if len(arquivos) >= MAX_IMAGENS_PROJETO:
+                            raise ValueError(f"Máximo de {MAX_IMAGENS_PROJETO} imagens por projeto atingido.")
+                        ang = str(body.get("angulo", "frente")).lower()
+                        if ang not in ANGULOS_VALIDOS:
+                            ang = "extra"
+                        _, png_limpo = decodificar_imagem_segura(raw, max_lado=960)
+                        img_name = f"foto_{len(arquivos) + 1:02d}_{ang}_{int(time.time()) % 10000}.png"
+                        (pasta / img_name).write_bytes(png_limpo)
+                        novos_itens.append({
+                            "arquivo": img_name,
+                            "angulo": ang,
+                            "origem": "foto",
+                            "nome_original": nome_orig[:80],
+                        })
+
+                    arquivos.extend(novos_itens)
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(
+                        pid,
+                        arquivos_json=arquivos[:MAX_IMAGENS_PROJETO],
+                        status="rascunho",
+                        etapa_atual=f"{len(arquivos)} imagem(ns) pronta(s) para análise e reconstrução 3D.",
+                    )
+                    self._send_json({"ok": True, "adicionados": novos_itens, "projeto": proj_upd})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/medidas") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão."}, status=403)
+                        return
+                    upd_campos: dict[str, Any] = {"medidas_json": body.get("medidas") or {}}
+                    if "nome" in body and body["nome"]:
+                        upd_campos["nome"] = body["nome"]
+                    if "modo_uso" in body and body["modo_uso"]:
+                        upd_campos["modo_uso"] = body["modo_uso"]
+                    if "observacoes" in body:
+                        upd_campos["observacoes"] = body["observacoes"]
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(pid, **upd_campos)
+                    self._send_json({"ok": True, "projeto": proj_upd})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/processar") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão."}, status=403)
+                        return
+                    if not proj["arquivos"]:
+                        raise ValueError("Envie pelo menos uma foto ou vídeo antes de reconstruir o modelo 3D.")
+                    if body.get("medidas"):
+                        ctx.db.atualizar_recon3d_projeto(pid, medidas_json=body["medidas"])
+                    if body.get("simulacao_params"):
+                        ctx.db.atualizar_recon3d_projeto(pid, simulacao_params_json=body["simulacao_params"])
+                    res = ctx.recon3d.iniciar_processamento(pid, sess["usuario"]["id"], ctx.scheduler.indicadores_cache)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "recon3d_processar", "estudio_recon", ip, f"Projeto #{pid}",
+                    )
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/cancelar") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    ok_c = ctx.recon3d.cancelar(pid)
+                    self._send_json({"ok": True, "cancelado": ok_c})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/editar") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão."}, status=403)
+                        return
+                    pasta = ctx.db.pasta_recon3d_projeto(pid)
+                    arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
+                    arq_orig = pasta / (proj.get("modelo_original_stl") or "modelo_original.stl")
+                    if not arq_curr.is_file():
+                        raise ValueError("Construa o modelo 3D antes de editar.")
+
+                    acao = str(body.get("acao", "comando")).lower()
+                    if acao == "restaurar_original":
+                        if not arq_orig.is_file():
+                            raise ValueError("Backup do modelo original não encontrado.")
+                        tris_novos = parse_stl(arq_orig.read_bytes())
+                        desc_ed = "Modelo restaurado para a versão original reconstruída."
+                    elif acao == "dimensoes":
+                        tris_atual = parse_stl(arq_curr.read_bytes())
+                        tris_novos = redimensionar_malha_mm(
+                            tris_atual,
+                            largura_x_mm=body.get("largura_x_mm"),
+                            profundidade_y_mm=body.get("profundidade_y_mm"),
+                            altura_z_mm=body.get("altura_z_mm"),
+                            proporcional=bool(body.get("proporcional", True)),
+                        )
+                        desc_ed = (
+                            f"Dimensões ajustadas manualmente "
+                            f"(L={body.get('largura_x_mm') or 'auto'} / P={body.get('profundidade_y_mm') or 'auto'} / "
+                            f"A={body.get('altura_z_mm') or 'auto'} mm, proporcional={bool(body.get('proporcional', True))})."
+                        )
+                    else:
+                        tris_atual = parse_stl(arq_curr.read_bytes())
+                        tris_novos, desc_ed = editar_modelo_por_comando(tris_atual, str(body.get("comando", "")))
+
+                    verif = verificar_e_reparar_malha(tris_novos, proj.get("analise") or {})
+                    stl_bytes = exportar_stl_binario(verif["tris"], proj["nome"])
+                    arq_curr.write_bytes(stl_bytes)
+                    sim = simular_impressao_e_custos(verif["tris"], proj.get("simulacao_params") or {}, ctx.scheduler.indicadores_cache)
+
+                    hist = list(proj.get("historico_edicoes") or [])
+                    hist.append({
+                        "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "usuario": sess["usuario"]["username"],
+                        "acao": desc_ed,
+                    })
+                    # Toda edição zera a aprovação anterior — exige conferência antes do 3MF!
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(
+                        pid,
+                        status="aguardando_aprovacao",
+                        etapa_atual=desc_ed,
+                        arquivo_3mf="",
+                        aprovado_por="",
+                        aprovado_em="",
+                        qualidade=verif["qualidade"],
+                        problemas_json=verif["problemas"],
+                        simulacao_json=sim,
+                        historico_edicoes_json=hist[-30:],
+                    )
+                    self._send_json({
+                        "ok": True,
+                        "descricao": desc_ed,
+                        "projeto": proj_upd,
+                        "stl_base64": base64.b64encode(stl_bytes).decode("ascii"),
+                    })
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/simular") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão."}, status=403)
+                        return
+                    pasta = ctx.db.pasta_recon3d_projeto(pid)
+                    arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
+                    if not arq_curr.is_file():
+                        raise ValueError("Reconstrua o modelo 3D antes de simular custos.")
+                    tris = parse_stl(arq_curr.read_bytes())
+                    sim = simular_impressao_e_custos(tris, body, ctx.scheduler.indicadores_cache)
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(
+                        pid,
+                        simulacao_params_json=body,
+                        simulacao_json=sim,
+                    )
+                    self._send_json({"ok": True, "simulacao": sim, "projeto": proj_upd})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/aprovar-gerar-3mf") and method == "POST":
+                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    if not body.get("confirmado_pelo_usuario"):
+                        raise ValueError("Aprovação explícita obrigatória antes de gerar o arquivo 3MF.")
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                        self._send_json({"erro": "Sem permissão."}, status=403)
+                        return
+                    pasta = ctx.db.pasta_recon3d_projeto(pid)
+                    arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
+                    if not arq_curr.is_file():
+                        raise ValueError("Modelo 3D ainda não foi reconstruído.")
+
+                    tris = parse_stl(arq_curr.read_bytes())
+                    verif = verificar_e_reparar_malha(tris, proj.get("analise") or {})
+                    sim = proj.get("simulacao") or simular_impressao_e_custos(verif["tris"], proj.get("simulacao_params") or {}, ctx.scheduler.indicadores_cache)
+
+                    bytes_3mf = exportar_3mf(
+                        verif["tris"],
+                        proj["nome"],
+                        material=sim.get("material", "PLA"),
+                        impressora=sim.get("impressora_nome", "Anycubic Kobra X"),
+                        observacoes=proj.get("observacoes", ""),
+                    )
+                    val_3mf = validar_3mf(bytes_3mf)
+                    if not val_3mf.get("valido"):
+                        raise RuntimeError(f"Falha na validação de integridade do arquivo 3MF: {val_3mf.get('erro')}")
+
+                    nome_3mf = f"modelo_aprovado_p{pid}.3mf"
+                    (pasta / nome_3mf).write_bytes(bytes_3mf)
+
+                    agora_ap = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(
+                        pid,
+                        status="concluido_3mf",
+                        etapa_atual=f"Arquivo 3MF gerado e validado ({val_3mf['triangulos']} triângulos, {val_3mf['dim_x_mm']}×{val_3mf['dim_y_mm']}×{val_3mf['dim_z_mm']} mm).",
+                        arquivo_3mf=nome_3mf,
+                        validacao_3mf_json=val_3mf,
+                        aprovado_por=sess["usuario"]["username"],
+                        aprovado_em=agora_ap,
+                    )
+                    # Salva também na biblioteca principal do Estúdio 3D se usuário tiver permissão
+                    if tem_permissao(sess["usuario"]["papel"], "estudio.editar"):
+                        try:
+                            ctx.db.salvar_modelo_estudio(
+                                usuario_id=sess["usuario"]["id"],
+                                nome=proj["nome"],
+                                categoria="IA Imagens 3D",
+                                formato="stl",
+                                conteudo_bytes=exportar_stl_binario(verif["tris"], proj["nome"]),
+                                analise=sim.get("analise_malha") or analisar_malha(verif["tris"]),
+                            )
+                        except Exception:
+                            pass
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "recon3d_aprovar_3mf", "estudio_recon", ip,
+                        f"Projeto #{pid} aprovado -> {nome_3mf} ({val_3mf['tamanho_bytes']} bytes)",
+                    )
+                    self._send_json({
+                        "ok": True,
+                        "validacao_3mf": val_3mf,
+                        "download_url": f"/api/estudio/recon/projetos/{pid}/download-3mf",
+                        "projeto": proj_upd,
+                    })
                     return
 
                 if path == "/api/estudio/analisar-ia" and method == "POST":

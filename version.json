@@ -1,10 +1,10 @@
 {
-  "version": "3.4.0",
+  "version": "3.5.0",
   "released_at": "2026-12-24",
   "notes": [
-    "Hospedagem híbrida no GitHub Pages (/plataforma/) com Cache Offline Persistente (IndexedDB + Service Worker) para PC e celular.",
-    "Resiliência contra queda de energia ou PC servidor desligado: produtos, vendas e aprendizados gravados no cache local do dispositivo são transferidos automaticamente para este servidor SQLite assim que ele religa (sincronização idempotente sem duplicações).",
-    "Suporte a conexão remota segura via Cloudflare HTTPS Tunnel (sem abrir portas do roteador e mantendo Ollama 100% privado).",
-    "Mantém IA Local Real Ollama, Pesquisa Profunda Valor & Acessibilidade, Multi-IA e política 100% Administrador Único / 70% Usuários."
+    "NOVA FERRAMENTA NO ESTÚDIO 3D: 'IA Modelagem 3D por Imagens' — transforma fotos, múltiplos ângulos e vídeos em modelos 3D reais editáveis e prontos para impressão.",
+    "Visão computacional real (OpenCV + Pillow + NumPy + Trimesh): extração automática de quadros nítidos de vídeos, segmentação de contorno, detecção de furos internos, proporções e 4 motores de reconstrução 3D (Visual Hull Multi-Vista, CAD Funcional com furos, Revolução Axial e Profundidade/Relevo).",
+    "Fluxo passo a passo para leigos (8 passos) com comparação visual IMAGEM ORIGINAL × MODELO 3D RECONSTRUÍDO, edição em português ('criar furo de 5mm', 'arredondar cantos', 'aumentar altura'), simulação real de impressão/custos e TELA DE APROVAÇÃO OBRIGATÓRIA antes de gerar o arquivo .3MF validado.",
+    "Suporte nativo a geração, validação e reabertura de arquivos .3MF (OPC/XML em milímetros) compatíveis com OrcaSlicer, Bambu Studio, Anycubic Slicer Next, Creality Print e Cura."
   ]
 }

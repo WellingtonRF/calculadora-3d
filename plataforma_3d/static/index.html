@@ -265,6 +265,20 @@
 
       <!-- 3B. ESTÚDIO 3D (ABA INTERNA INTEGRADA) -->
       <section id="view-estudio" class="view">
+        <div class="card" style="padding:12px 16px; margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div>
+              <strong>Ferramentas do Estúdio 3D</strong>
+              <span class="muted" style="margin-left:8px; font-size:0.82rem;">Tudo integrado na mesma sessão e biblioteca do sistema</span>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn sm primary" id="btnEstModeClassic">🧊 Visualizador, Editor &amp; Conversor</button>
+              <button type="button" class="btn sm" id="btnEstModeRecon">📸 IA Modelagem 3D por Imagens (Fotos/Vídeos → 3MF)</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="estudioClassicWrap">
         <div class="grid-12">
           <!-- Visualizador 3D + Métricas + Ações -->
           <div class="card">
@@ -275,8 +289,8 @@
               </div>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <label class="btn sm primary" style="cursor:pointer;">
-                  Abrir STL / OBJ
-                  <input id="stFileInput" type="file" accept=".stl,.obj" class="hidden" />
+                  Abrir STL / OBJ / 3MF
+                  <input id="stFileInput" type="file" accept=".stl,.obj,.3mf" class="hidden" />
                 </label>
                 <button type="button" class="btn sm" id="btnStWireframe">Wireframe</button>
                 <button type="button" class="btn sm" id="btnStResetCam">Centralizar</button>
@@ -415,6 +429,7 @@
               <div class="field">
                 <label for="stConvFmt">Formato de saída</label>
                 <select id="stConvFmt">
+                  <option value="3mf">3MF Padrão (.3mf — unidades mm + metadados)</option>
                   <option value="stl_bin">STL Binário (.stl — compacto, padrão fatiadores)</option>
                   <option value="stl_ascii">STL ASCII (.stl — texto legível)</option>
                   <option value="obj">Wavefront OBJ (.obj — modelagem 3D)</option>
@@ -458,6 +473,295 @@
             </table>
           </div>
         </div>
+        </div><!-- /estudioClassicWrap -->
+
+        <!-- ========== NOVA FERRAMENTA INTERNA: IA MODELAGEM 3D POR IMAGENS ========== -->
+        <div id="estudioReconWrap" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>📸 IA Modelagem 3D por Imagens (Fotos &amp; Vídeos → Modelo 3D → 3MF)</h2>
+                <div class="muted">Fluxo guiado: <strong>ANALISAR → MODELAR → VISUALIZAR → DIMENSIONAR → CALCULAR CUSTOS → APROVAR → GERAR 3MF</strong></div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn sm primary" id="btnReconNovo">+ Novo Projeto</button>
+                <button type="button" class="btn sm" id="btnReconRefresh">Atualizar Projetos</button>
+              </div>
+            </div>
+            <div class="recon-stepper" id="reconStepper">
+              <span class="rstep active" data-rstep="1">1. Fotos/Vídeo</span>
+              <span class="rstep" data-rstep="2">2. Medidas</span>
+              <span class="rstep" data-rstep="3">3. Análise IA</span>
+              <span class="rstep" data-rstep="4">4. Modelo 3D</span>
+              <span class="rstep" data-rstep="5">5. Visualizar/Editar</span>
+              <span class="rstep" data-rstep="6">6. Custos</span>
+              <span class="rstep" data-rstep="7">7. Aprovação</span>
+              <span class="rstep" data-rstep="8">8. Baixar 3MF</span>
+            </div>
+          </div>
+
+          <!-- PASSO 1 & PASSO 2: Entrada de Imagens/Vídeos + Medidas -->
+          <div class="grid-2" id="reconSecEntrada">
+            <div class="card">
+              <div class="card-head"><h2>PASSO 1 — Envie suas Fotos ou Vídeo</h2><span id="reconProjBadge" class="pill blue">Novo projeto</span></div>
+              <div class="form-grid">
+                <div class="field"><label for="recNome">Nome do objeto</label><input id="recNome" type="text" placeholder="Ex.: Suporte de controle, Engrenagem, Vaso..." value="Meu Objeto 3D" /></div>
+                <div class="field"><label for="recModo">Objetivo da modelagem</label>
+                  <select id="recModo">
+                    <option value="visual">Reproduzir objeto visualmente</option>
+                    <option value="funcional">Criar peça funcional (prioriza CAD + furos)</option>
+                    <option value="reposicao">Criar peça de reposição</option>
+                    <option value="parcial">Reproduzir apenas uma parte</option>
+                    <option value="modificado">Modificar o objeto original</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="recObs">Observações de detalhes que precisam ser preservados</label>
+                <input id="recObs" type="text" placeholder="Ex.: Preservar furo central de 5mm, base reta para apoiar na mesa..." />
+              </div>
+
+              <div class="recon-tips">
+                <strong>💡 Dicas para melhores resultados:</strong> apoie o objeto em um <strong>fundo liso e contrastante</strong> (ex.: peça escura em mesa clara), com boa iluminação sem sombras fortes. Envie fotos retas de <strong>Frente + Lado + Topo</strong> (ou um vídeo girando devagar 360°).
+              </div>
+
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; margin:10px 0;">
+                <div class="field" style="margin:0; min-width:165px;">
+                  <label for="recAngulo">Posição da foto</label>
+                  <select id="recAngulo">
+                    <option value="frente">Frente</option>
+                    <option value="tras">Trás</option>
+                    <option value="direita">Lado direito</option>
+                    <option value="esquerda">Lado esquerdo</option>
+                    <option value="superior">Parte superior (Topo)</option>
+                    <option value="inferior">Parte inferior (Base)</option>
+                    <option value="extra">Perspectiva adicional</option>
+                  </select>
+                </div>
+                <label class="btn sm primary" style="cursor:pointer;">
+                  🖼️ Enviar Foto(s)
+                  <input id="recFotoInput" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple class="hidden" />
+                </label>
+                <label class="btn sm" style="cursor:pointer;">
+                  📷 Câmera
+                  <input id="recCamInput" type="file" accept="image/*" capture="environment" class="hidden" />
+                </label>
+                <label class="btn sm success" style="cursor:pointer;">
+                  🎬 Enviar Vídeo (MP4/MOV)
+                  <input id="recVideoInput" type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" class="hidden" />
+                </label>
+              </div>
+
+              <div id="recDropZone" class="recon-drop">
+                Arraste e solte fotos (JPG, PNG, WEBP) ou vídeo do objeto girando (MP4, MOV) aqui
+              </div>
+              <div id="recThumbs" class="recon-thumbs"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h2>PASSO 2 — Informe ao Menos Uma Medida Conhecida (mm)</h2></div>
+              <p class="muted" style="margin-top:0; font-size:0.83rem;">
+                Todas as dimensões são em <strong>milímetros (mm)</strong> — exemplo: <code>12 cm = 120 mm</code>.
+                Informe pelo menos uma medida real (ex.: altura) para a IA calcular automaticamente as demais proporções com precisão.
+              </p>
+              <div class="form-grid">
+                <div class="field"><label for="recAlt">Altura real (mm)</label><input id="recAlt" type="number" step="0.5" min="1" placeholder="Ex.: 120" /></div>
+                <div class="field"><label for="recLar">Largura real (mm)</label><input id="recLar" type="number" step="0.5" min="1" placeholder="Ex.: 80" /></div>
+                <div class="field"><label for="recPro">Profundidade real (mm)</label><input id="recPro" type="number" step="0.5" min="1" placeholder="Ex.: 45" /></div>
+                <div class="field"><label for="recDia">Diâmetro (mm — se redondo)</label><input id="recDia" type="number" step="0.5" min="1" placeholder="Opcional" /></div>
+                <div class="field"><label for="recEsp">Espessura da peça (mm)</label><input id="recEsp" type="number" step="0.5" min="1" placeholder="Opcional" /></div>
+                <div class="field"><label for="recDFur">Distância entre furos (mm)</label><input id="recDFur" type="number" step="0.5" min="1" placeholder="Opcional" /></div>
+              </div>
+
+              <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+                <button type="button" class="btn primary" id="btnReconProcessar" style="width:100%; justify-content:center; padding:11px;">
+                  🚀 PASSO 3 &amp; 4 — Analisar Imagens e Construir Modelo 3D
+                </button>
+                <div id="recProgressWrap" class="hidden" style="margin-top:10px;">
+                  <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
+                    <span id="recEtapaTxt">Processando...</span>
+                    <strong id="recPctTxt">0%</strong>
+                  </div>
+                  <div style="height:8px; background:var(--border); border-radius:999px; overflow:hidden;">
+                    <div id="recProgBar" style="height:100%; width:0%; background:var(--primary); transition:width 0.3s;"></div>
+                  </div>
+                  <button type="button" class="btn sm danger" id="btnReconCancelar" style="margin-top:8px;">Cancelar Processamento</button>
+                </div>
+              </div>
+
+              <div id="recAnaliseBox" class="hidden" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border); font-size:0.83rem;"></div>
+            </div>
+          </div>
+
+          <!-- PASSO 5: Pré-visualização 3D Obrigatória + Comparação + Edição -->
+          <div id="reconSecPreview" class="card hidden">
+            <div class="card-head">
+              <div>
+                <h2>PASSO 5 — Pré-Visualização 3D Obrigatória, Dimensões &amp; Edição</h2>
+                <div class="muted">Compare a imagem original com o modelo 3D reconstruído na mesa virtual antes de aprovar.</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn sm" data-rcam="frente">Frente</button>
+                <button type="button" class="btn sm" data-rcam="verso">Verso</button>
+                <button type="button" class="btn sm" data-rcam="topo">Topo</button>
+                <button type="button" class="btn sm" data-rcam="base">Base</button>
+                <button type="button" class="btn sm" id="btnRecWire">Wireframe</button>
+                <button type="button" class="btn sm primary" id="btnRecIrAprovacao">Ir para Aprovação →</button>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                  <strong>IMAGEM ORIGINAL (Referência)</strong>
+                  <select id="recCompareSel" style="width:auto; font-size:0.8rem;"></select>
+                </div>
+                <div class="recon-orig-box">
+                  <img id="recOrigImg" alt="Imagem original de referência" />
+                </div>
+              </div>
+              <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                  <strong>MODELO 3D RECONSTRUÍDO (Mesa Virtual)</strong>
+                  <span id="recQualBadge" class="pill blue">Qualidade</span>
+                </div>
+                <div class="studio-canvas-wrap" style="height:320px;">
+                  <canvas id="recCanvas3D"></canvas>
+                  <div class="studio-canvas-hint">Arraste para girar • Roda do mouse para zoom</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-metrics" id="recMetricasBox" style="margin-top:12px;"></div>
+
+            <div class="grid-2" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+              <div>
+                <h3 style="margin:0 0 8px; font-size:0.95rem;">Ajustar Dimensões Manualmente (mm)</h3>
+                <div class="form-grid">
+                  <div class="field"><label for="recEdLar">Largura X (mm)</label><input id="recEdLar" type="number" step="0.5" min="2" /></div>
+                  <div class="field"><label for="recEdPro">Profundidade Y (mm)</label><input id="recEdPro" type="number" step="0.5" min="2" /></div>
+                  <div class="field"><label for="recEdAlt">Altura Z (mm)</label><input id="recEdAlt" type="number" step="0.5" min="2" /></div>
+                </div>
+                <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; margin-bottom:8px;">
+                  <input type="checkbox" id="recEdProp" checked /> Atualizar proporcionalmente
+                </label>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <button type="button" class="btn sm primary" id="btnRecAplicarDims">Aplicar Novas Dimensões</button>
+                  <button type="button" class="btn sm" id="btnRecRestaurarOrig">↩ Restaurar Original</button>
+                </div>
+              </div>
+
+              <div>
+                <h3 style="margin:0 0 8px; font-size:0.95rem;">Edição por Comandos em Português</h3>
+                <div style="display:flex; gap:6px;">
+                  <input id="recCmdInput" type="text" placeholder="Ex.: criar furo de 5mm, arredondar cantos, aumentar espessura..." />
+                  <button type="button" class="btn sm primary" id="btnRecExecCmd">Aplicar</button>
+                </div>
+                <div style="display:flex; gap:5px; flex-wrap:wrap; margin-top:8px;">
+                  <button type="button" class="btn sm" data-rcmd="criar furo de 5mm">Criar furo 5mm</button>
+                  <button type="button" class="btn sm" data-rcmd="arredondar cantos">Arredondar cantos</button>
+                  <button type="button" class="btn sm" data-rcmd="aumentar espessura">Reforçar / Espessura +25%</button>
+                  <button type="button" class="btn sm" data-rcmd="adicionar encaixe">Adicionar encaixes</button>
+                  <button type="button" class="btn sm" data-rcmd="adicionar base">Adicionar base</button>
+                  <button type="button" class="btn sm" data-rcmd="deitar peça">Deitar peça (90°)</button>
+                </div>
+                <div id="recEditHist" class="muted" style="font-size:0.76rem; margin-top:8px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PASSO 6: Simulação de Impressão e Custos -->
+          <div id="reconSecSimulacao" class="card hidden">
+            <div class="card-head">
+              <div>
+                <h2>PASSO 6 — Simulação de Impressão e Custos</h2>
+                <div class="muted" id="recSimTipo">Estimativa preliminar antes do fatiador usando regras reais 2026.</div>
+              </div>
+              <button type="button" class="btn sm primary" id="btnRecRecalcSim">Recalcular Custos</button>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label for="recSimImp">Impressora 3D</label>
+                <select id="recSimImp">
+                  <option value="anycubic_kobra_x">Anycubic Kobra X (110W)</option>
+                  <option value="creality_ender_3">Creality Ender 3 (125W)</option>
+                </select>
+              </div>
+              <div class="field"><label for="recSimMat">Filamento</label>
+                <select id="recSimMat">
+                  <option value="PLA">PLA</option><option value="PLA+">PLA+</option>
+                  <option value="PETG">PETG</option><option value="ABS">ABS</option><option value="TPU">TPU</option>
+                </select>
+              </div>
+              <div class="field"><label for="recSimMarca">Marca do material</label><input id="recSimMarca" type="text" value="3D Lab / Padrão" /></div>
+              <div class="field"><label for="recSimPrecoRolo">Preço do rolo (R$)</label><input id="recSimPrecoRolo" type="number" step="1" value="95" /></div>
+              <div class="field"><label for="recSimPesoRolo">Peso do rolo (g)</label><input id="recSimPesoRolo" type="number" step="50" value="1000" /></div>
+              <div class="field"><label for="recSimQual">Qualidade / Camada</label>
+                <select id="recSimQual">
+                  <option value="alta">Alta (0,12 mm)</option>
+                  <option value="detalhada">Detalhada (0,16 mm)</option>
+                  <option value="padrao" selected>Padrão (0,20 mm)</option>
+                  <option value="rapida">Rápida (0,28 mm)</option>
+                </select>
+              </div>
+              <div class="field"><label for="recSimInfill">Preenchimento (%)</label><input id="recSimInfill" type="number" min="0" max="100" step="5" value="20" /></div>
+              <div class="field"><label for="recSimParedes">Paredes</label><input id="recSimParedes" type="number" min="1" max="8" value="2" /></div>
+              <div class="field"><label for="recSimCanal">Canal de venda</label>
+                <select id="recSimCanal">
+                  <option value="shopee_2026">Shopee 2026</option>
+                  <option value="tiktok_shop_2026">TikTok Shop 2026</option>
+                  <option value="ml_classico_2026">Mercado Livre</option>
+                  <option value="venda_direta">Venda Direta (Pix)</option>
+                </select>
+              </div>
+            </div>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.83rem; margin-bottom:10px;">
+              <input type="checkbox" id="recSimSuporte" /> Ativar suportes (+15% filamento)
+            </label>
+            <div class="kpi-grid" id="recSimKpis" style="grid-template-columns:repeat(auto-fit, minmax(150px, 1fr));"></div>
+          </div>
+
+          <!-- PASSO 7: TELA DE APROVAÇÃO OBRIGATÓRIA ANTES DE GERAR O 3MF -->
+          <div id="reconSecAprovacao" class="card hidden" style="border:2px solid var(--primary);">
+            <div class="card-head">
+              <div>
+                <h2>PASSO 7 — Conferência e Aprovação Obrigatória Antes de Gerar o 3MF</h2>
+                <div class="muted">O arquivo <strong>.3MF definitivo</strong> só será gerado depois que você conferir todos os dados abaixo e clicar em <strong>APROVAR E GERAR ARQUIVO 3MF</strong>.</div>
+              </div>
+              <span class="pill warn" id="recAprovBadge">Aguardando sua aprovação</span>
+            </div>
+            <div id="recAprovResumo" class="recon-aprov-grid"></div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+              <button type="button" class="btn" id="btnRecAprovEditar">✏️ EDITAR MODELO</button>
+              <button type="button" class="btn warn" id="btnRecAprovRefazer" style="border-color:#f59e0b; color:#b45309;">🔄 REFAZER MODELAGEM</button>
+              <button type="button" class="btn success" id="btnRecAprovGerar3mf" style="margin-left:auto; padding:11px 18px; font-weight:700;">✅ APROVAR E GERAR ARQUIVO 3MF</button>
+            </div>
+          </div>
+
+          <!-- PASSO 8: Download do 3MF Validado -->
+          <div id="reconSec3mf" class="card hidden" style="background:#f0fdf4; border-color:#86efac;">
+            <div class="card-head">
+              <div>
+                <h2>PASSO 8 — Arquivo .3MF Gerado e Validado com Sucesso!</h2>
+                <div class="muted" id="rec3mfValTxt"></div>
+              </div>
+            </div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+              <a id="btnRecBaixar3mf" class="btn success" href="#" download>⬇️ Baixar Arquivo .3MF</a>
+              <button type="button" class="btn primary" id="btnRecAbrirEstudio">🧊 Abrir Modelo no Visualizador Principal do Estúdio 3D</button>
+            </div>
+          </div>
+
+          <!-- Projetos Salvos de Reconstrução 3D -->
+          <div class="card">
+            <div class="card-head"><h2>Projetos Salvos — IA Modelagem 3D por Imagens</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Projeto</th><th>Objetivo</th><th>Fotos</th><th>Qualidade</th><th>Status</th><th>Atualizado</th><th>Ações</th></tr></thead>
+                <tbody id="recProjetosBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div><!-- /estudioReconWrap -->
       </section>
 
       <!-- 4. GARIMPO INTELIGENTE DE FILAMENTOS -->
@@ -832,5 +1136,6 @@
 <div id="toast" class="toast"></div>
 <script src="./offline_sync.js"></script>
 <script src="./app.js"></script>
+<script src="./recon3d.js"></script>
 </body>
 </html>

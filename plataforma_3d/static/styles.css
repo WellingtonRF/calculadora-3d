@@ -316,3 +316,47 @@ table.tbl tr:hover td { background: #f8fafc; }
   border-radius: 6px; padding: 2px 7px; font-size: 0.72rem; cursor: pointer;
 }
 .fb-btn:hover { background: var(--soft); }
+
+/* ---------------- IA Modelagem 3D por Imagens (Estúdio 3D) ---------------- */
+.recon-stepper {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px;
+}
+.rstep {
+  font-size: 0.76rem; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+  background: var(--soft); border: 1px solid var(--border); color: var(--muted);
+}
+.rstep.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.rstep.done { background: #dcfce7; border-color: #86efac; color: #166534; }
+.recon-tips {
+  background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a;
+  border-radius: 10px; padding: 9px 12px; font-size: 0.8rem; line-height: 1.45;
+}
+.recon-drop {
+  border: 2px dashed #94a3b8; border-radius: 12px; padding: 18px 12px;
+  text-align: center; color: var(--muted); font-size: 0.83rem;
+  background: var(--soft); transition: border-color 0.15s, background 0.15s;
+}
+.recon-drop.dragover { border-color: var(--primary); background: #eff6ff; color: var(--primary); }
+.recon-thumbs {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 8px; margin-top: 10px;
+}
+.recon-thumb {
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  background: #fff; text-align: center; font-size: 0.72rem;
+}
+.recon-thumb img { width: 100%; height: 74px; object-fit: cover; display: block; }
+.recon-thumb span { display: block; padding: 3px 4px; color: var(--muted); font-weight: 600; }
+.recon-orig-box {
+  height: 320px; border-radius: 12px; border: 1px solid var(--border);
+  background: #0f172a; display: flex; align-items: center; justify-content: center; overflow: hidden;
+}
+.recon-orig-box img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.recon-aprov-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px; font-size: 0.83rem;
+}
+.recon-aprov-item {
+  background: var(--soft); border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+}
+.recon-aprov-item strong { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 3px; text-transform: uppercase; }

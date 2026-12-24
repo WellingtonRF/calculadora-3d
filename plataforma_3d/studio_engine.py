@@ -14,12 +14,15 @@ Módulo Backend do ESTÚDIO 3D (Integrado à Plataforma 3D existente).
 from __future__ import annotations
 
 import glob
+import io
 import math
 import os
 from pathlib import Path
 import struct
 import subprocess
 from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
 
 # Densidades reais em g/cm³
 DENSIDADE_MATERIAL: dict[str, float] = {
@@ -157,13 +160,68 @@ def parse_obj(data: bytes) -> list[Triangle]:
     return tris
 
 
+def parse_3mf(data: bytes) -> list[Triangle]:
+    """Lê um arquivo 3MF padrão (OPC ZIP + 3D/3dmodel.model) em lista de triângulos (em mm)."""
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("Arquivo 3MF excede o limite máximo de 15 MB.")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Arquivo 3MF inválido ou corrompido (ZIP).") from exc
+
+    with zf:
+        model_path = next((n for n in zf.namelist() if n.lower().endswith(".model")), None)
+        if not model_path:
+            raise ValueError("Arquivo 3MF não contém malha .model válida.")
+        xml_bytes = zf.read(model_path)
+
+    root = ET.fromstring(xml_bytes)
+    unit = (root.attrib.get("unit") or "millimeter").lower()
+    fator = {
+        "micron": 0.001, "millimeter": 1.0, "centimeter": 10.0,
+        "inch": 25.4, "foot": 304.8, "meter": 1000.0,
+    }.get(unit, 1.0)
+
+    tris: list[Triangle] = []
+    for elem in root.iter():
+        if elem.tag.endswith("mesh"):
+            verts: list[tuple[float, float, float]] = []
+            for ch in elem:
+                if ch.tag.endswith("vertices"):
+                    for v in ch:
+                        verts.append((
+                            float(v.attrib["x"]) * fator,
+                            float(v.attrib["y"]) * fator,
+                            float(v.attrib["z"]) * fator,
+                        ))
+                elif ch.tag.endswith("triangles"):
+                    for t in ch:
+                        v1 = int(t.attrib["v1"])
+                        v2 = int(t.attrib["v2"])
+                        v3 = int(t.attrib["v3"])
+                        if 0 <= v1 < len(verts) and 0 <= v2 < len(verts) and 0 <= v3 < len(verts):
+                            tris.append((verts[v1], verts[v2], verts[v3]))
+                            if len(tris) > MAX_TRIANGLES:
+                                raise ValueError(f"Modelo 3MF excede o limite de {MAX_TRIANGLES} triângulos.")
+    if not tris:
+        raise ValueError("Nenhum triângulo válido encontrado no arquivo 3MF.")
+    return tris
+
+
 def parse_malha(nome_arquivo: str, data: bytes) -> tuple[list[Triangle], str]:
     ext = nome_arquivo.lower().rsplit(".", 1)[-1] if "." in nome_arquivo else ""
+    if ext == "3mf":
+        return parse_3mf(data), "3mf"
     if ext == "obj":
         return parse_obj(data), "obj"
     if ext == "stl":
         return parse_stl(data), "stl"
     # Tenta autodetectar
+    if data[:2] == b"PK":
+        try:
+            return parse_3mf(data), "3mf"
+        except Exception:
+            pass
     try:
         return parse_stl(data), "stl"
     except Exception:
@@ -216,6 +274,141 @@ def exportar_obj(tris: list[Triangle], nome: str = "modelo_3d") -> bytes:
     linhas.extend(f"v {x:.5f} {y:.5f} {z:.5f}" for x, y, z in verts)
     linhas.extend(f"f {a} {b} {c}" for a, b, c in faces)
     return ("\n".join(linhas) + "\n").encode("utf-8")
+
+
+def exportar_3mf(
+    tris: list[Triangle],
+    nome: str = "modelo_3d",
+    *,
+    material: str = "PLA",
+    impressora: str = "Anycubic Kobra X",
+    cor_hex: str = "#2563EB",
+    observacoes: str = "",
+) -> bytes:
+    """
+    Gera um arquivo .3MF oficial (Especificação Core 3MF / OPC ZIP) em milímetros,
+    compatível com OrcaSlicer, Bambu Studio, Anycubic Slicer Next, Creality Print,
+    PrusaSlicer, UltiMaker Cura e Visualizador 3D do Windows.
+    Preserva unidades (millimeter), metadados, material/cor base e escala real.
+    """
+    if not tris:
+        raise ValueError("Não é possível gerar 3MF de uma malha vazia.")
+
+    # Dedup de vértices para malha compacta e manifold limpa
+    vert_map: dict[tuple[float, float, float], int] = {}
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    for v1, v2, v3 in tris:
+        idxs = []
+        for v in (v1, v2, v3):
+            key = (round(float(v[0]), 4), round(float(v[1]), 4), round(float(v[2]), 4))
+            idx = vert_map.get(key)
+            if idx is None:
+                idx = len(verts)
+                verts.append(key)
+                vert_map[key] = idx
+            idxs.append(idx)
+        # Remove triângulos degenerados
+        if idxs[0] != idxs[1] and idxs[1] != idxs[2] and idxs[2] != idxs[0]:
+            faces.append((idxs[0], idxs[1], idxs[2]))
+
+    if not faces:
+        raise ValueError("Malha não possui triângulos válidos após limpeza.")
+
+    def _xml_esc(txt: str) -> str:
+        return (
+            str(txt or "")
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+
+    cor_limpa = cor_hex if (len(cor_hex) in (7, 9) and cor_hex.startswith("#")) else "#2563EB"
+    if len(cor_limpa) == 7:
+        cor_limpa += "FF"
+
+    verts_xml = "\n".join(f'          <vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}" />' for x, y, z in verts)
+    tris_xml = "\n".join(f'          <triangle v1="{a}" v2="{b}" v3="{c}" />' for a, b, c in faces)
+
+    model_xml = f'''<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="pt-BR" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <metadata name="Title">{_xml_esc(nome[:120])}</metadata>
+  <metadata name="Application">Plataforma 3D Inteligente - IA Modelagem 3D por Imagens</metadata>
+  <metadata name="Description">{_xml_esc(observacoes[:240] or f"Modelo 3D reconstruido para impressao ({material} / {impressora})")}</metadata>
+  <metadata name="Material">{_xml_esc(material)}</metadata>
+  <metadata name="Printer">{_xml_esc(impressora)}</metadata>
+  <resources>
+    <basematerials id="2">
+      <base name="{_xml_esc(material)}" displaycolor="{cor_limpa}" />
+    </basematerials>
+    <object id="1" name="{_xml_esc(nome[:80])}" type="model" pid="2" pindex="0">
+      <mesh>
+        <vertices>
+{verts_xml}
+        </vertices>
+        <triangles>
+{tris_xml}
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build>
+    <item objectid="1" />
+  </build>
+</model>
+'''
+
+    content_types = '''<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml" />
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml" />
+</Types>
+'''
+
+    rels_xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />
+</Relationships>
+'''
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", rels_xml.encode("utf-8"))
+        zf.writestr("3D/3dmodel.model", model_xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+def validar_3mf(data: bytes) -> dict[str, Any]:
+    """Valida abertura, estrutura OPC/XML, unidade em mm e integridade dos triângulos do .3MF."""
+    if not data or len(data) < 100:
+        return {"valido": False, "erro": "Arquivo 3MF vazio ou incompleto."}
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            nomes = set(zf.namelist())
+            if "[Content_Types].xml" not in nomes or "_rels/.rels" not in nomes:
+                return {"valido": False, "erro": "Estrutura OPC obrigatória ([Content_Types].xml / _rels/.rels) ausente."}
+            if not any(n.lower().endswith(".model") for n in nomes):
+                return {"valido": False, "erro": "Arquivo 3D/3dmodel.model ausente."}
+            bad = zf.testzip()
+            if bad is not None:
+                return {"valido": False, "erro": f"Entrada ZIP corrompida: {bad}"}
+        tris = parse_3mf(data)
+        xs = [v[0] for t in tris for v in t]
+        ys = [v[1] for t in tris for v in t]
+        zs = [v[2] for t in tris for v in t]
+        return {
+            "valido": True,
+            "tamanho_bytes": len(data),
+            "triangulos": len(tris),
+            "unidade": "millimeter",
+            "dim_x_mm": round(max(xs) - min(xs), 2),
+            "dim_y_mm": round(max(ys) - min(ys), 2),
+            "dim_z_mm": round(max(zs) - min(zs), 2),
+        }
+    except Exception as exc:
+        return {"valido": False, "erro": str(exc)}
 
 
 def transformar_malha(
