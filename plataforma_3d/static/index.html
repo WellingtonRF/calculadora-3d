@@ -34,25 +34,29 @@
       <button type="button" id="btnEntrarOffline" class="btn sm hidden" style="margin-top:8px; width:100%; justify-content:center; border-color:#f59e0b; color:#b45309;">⚡ PC Servidor offline — Entrar usando Cache deste dispositivo</button>
     </div>
 
-    <!-- Setup do 1º Administrador (exibido apenas na 1ª execução) -->
+    <!-- Setup do 1º Superadministrador (exibido apenas na 1ª execução) -->
     <form id="setupForm" class="hidden">
       <div class="auth-note">
-        <strong>Primeiro acesso detectado:</strong> crie a conta principal de <strong>ADMINISTRADOR</strong>. A senha será protegida com hash seguro (<span id="hashAlgoTxt">Argon2id</span>).
+        <strong>Primeiro acesso detectado:</strong> crie a conta principal do proprietário (<strong>SUPERADMINISTRADOR</strong>). A senha será protegida com hash seguro (<span id="hashAlgoTxt">Argon2id</span>).
       </div>
       <div class="field"><label for="setupNome">Nome completo</label><input id="setupNome" type="text" required placeholder="Ex.: Wellington" /></div>
       <div class="field"><label for="setupUser">Nome de usuário</label><input id="setupUser" type="text" required placeholder="Ex.: admin" /></div>
       <div class="field"><label for="setupEmail">E-mail</label><input id="setupEmail" type="email" required placeholder="voce@exemplo.com" /></div>
       <div class="field"><label for="setupSenha">Senha (mínimo 6 caracteres)</label><input id="setupSenha" type="password" required minlength="6" /></div>
-      <button type="submit" class="btn primary" style="width:100%; justify-content:center; padding:11px;">Criar Administrador e Entrar</button>
+      <button type="submit" class="btn primary" style="width:100%; justify-content:center; padding:11px;">Criar Superadministrador e Entrar</button>
     </form>
 
-    <!-- Login normal -->
+    <!-- Login normal (com suporte a 2FA TOTP) -->
     <form id="loginForm" class="hidden">
       <div class="field"><label for="loginId">Usuário ou E-mail</label><input id="loginId" type="text" required autocomplete="username" /></div>
       <div class="field"><label for="loginSenha">Senha</label><input id="loginSenha" type="password" required autocomplete="current-password" /></div>
+      <div id="login2faWrap" class="field hidden">
+        <label for="login2faCode">Código 2FA (6 dígitos ou código de recuperação)</label>
+        <input id="login2faCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Ex.: 123456" />
+      </div>
       <button type="submit" class="btn primary" style="width:100%; justify-content:center; padding:11px;">Entrar no Sistema</button>
       <p class="muted" style="margin-top:12px; text-align:center;">
-        Esqueceu sua senha? Solicite redefinição ao <strong>ADMINISTRADOR</strong> do servidor.
+        Esqueceu sua senha? Solicite redefinição ao <strong>SUPERADMINISTRADOR</strong> do servidor.
       </p>
     </form>
   </div>
@@ -88,8 +92,11 @@
       <span>Central do Agente IA</span>
       <span id="sidePendBadge" class="nav-badge hidden">0</span>
     </button>
+    <button class="nav-item" data-view="admin_central" data-perm="admin.central"><span>Central de Administração</span></button>
+    <button class="nav-item" data-view="auditoria" data-perm="auditoria.ver"><span>Auditoria &amp; Segurança</span></button>
     <button class="nav-item" data-view="automacoes" data-perm="automacoes.gerenciar"><span>Automações &amp; Backups</span></button>
     <button class="nav-item" data-view="usuarios" data-perm="usuarios.gerenciar"><span>Usuários &amp; Permissões</span></button>
+    <button class="nav-item" data-view="privacidade"><span>Privacidade, 2FA &amp; LGPD</span></button>
   </aside>
 
   <div class="main-area">
@@ -1030,8 +1037,11 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>Backups do Banco SQLite</h2>
-              <button type="button" class="btn sm success" id="btnCriarBackup">Criar Backup Agora</button>
+              <h2>Backups do Banco e Projetos</h2>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn sm success" id="btnCriarBackup">Backup SQLite</button>
+                <button type="button" class="btn sm primary" id="btnCriarBackupZip">📦 Backup Completo (.ZIP)</button>
+              </div>
             </div>
             <div class="table-wrap">
               <table class="tbl"><thead><tr><th>Arquivo</th><th class="num">Tamanho</th><th>Data</th><th></th></tr></thead><tbody id="backupsBody"></tbody></table>
@@ -1092,14 +1102,240 @@
               <div class="field"><label for="nuEmail">E-mail</label><input id="nuEmail" type="email" required /></div>
               <div class="field"><label for="nuPapel">Nível de acesso</label>
                 <select id="nuPapel">
-                  <option value="OPERADOR">OPERADOR (usa módulos e cadastra produtos)</option>
+                  <option value="USUARIO">USUÁRIO (ambiente isolado, recursos permitidos)</option>
+                  <option value="OPERADOR">OPERADOR (módulos 3D e projetos próprios)</option>
                   <option value="CONSULTA">CONSULTA (somente visualização)</option>
+                  <option value="ADMINISTRADOR">ADMINISTRADOR (delegado pelo Superadmin)</option>
                 </select>
-                <div class="muted" style="font-size:0.75rem;">Somente a conta principal pode ser ADMINISTRADOR.</div>
+                <div class="muted" style="font-size:0.75rem;">Somente o proprietário principal possui a conta SUPERADMINISTRADOR.</div>
               </div>
               <div class="field"><label for="nuSenha">Senha inicial (mín. 6 caracteres)</label><input id="nuSenha" type="password" required minlength="6" /></div>
               <button type="submit" class="btn primary">Cadastrar Usuário</button>
             </form>
+          </div>
+        </div>
+
+        <!-- Editor Granular de Permissões & Cotas (Exclusivo SUPERADMINISTRADOR) -->
+        <div id="userPermsEditorCard" class="card hidden" style="margin-top:14px;">
+          <div class="card-head">
+            <h2 id="uPermTitle">Editar Permissões &amp; Cotas</h2>
+            <button type="button" class="btn sm" id="btnFecharUserPerms">Fechar</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="uPermPapel">Perfil Base</label>
+              <select id="uPermPapel">
+                <option value="ADMINISTRADOR">ADMINISTRADOR</option>
+                <option value="OPERADOR">OPERADOR</option>
+                <option value="USUARIO">USUÁRIO</option>
+                <option value="CONSULTA">CONSULTA</option>
+              </select>
+            </div>
+            <div class="field"><label for="uPermMaxMb">Limite de armazenamento (MB)</label><input id="uPermMaxMb" type="number" min="10" value="256" /></div>
+            <div class="field"><label for="uPermMaxTar">Limite de tarefas/dia</label><input id="uPermMaxTar" type="number" min="5" value="30" /></div>
+          </div>
+          <div class="grid-2" style="margin-top:10px;">
+            <div>
+              <strong>Módulos autorizados individualmente:</strong>
+              <div id="uPermModsBox" style="margin-top:6px;"></div>
+            </div>
+            <div>
+              <strong>Permissões administrativas delegáveis (apenas perfil ADMINISTRADOR):</strong>
+              <div id="uPermAdminBox" style="margin-top:6px;"></div>
+            </div>
+          </div>
+          <div style="margin-top:12px;">
+            <button type="button" class="btn success" id="btnSalvarUserPerms">Salvar Permissões &amp; Cotas no Servidor</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 10. CENTRAL DE ADMINISTRAÇÃO (EXCLUSIVO SUPERADMIN / ADMIN AUTORIZADO) -->
+      <section id="view-admin_central" class="view">
+        <div class="kpi-grid">
+          <div class="kpi blue"><div class="kpi-label">Usuários Cadastrados</div><div class="kpi-val" id="admTotalUsers">0</div><div class="kpi-sub" id="admUsersSub">0 ativos</div></div>
+          <div class="kpi green"><div class="kpi-label">Usuários Conectados</div><div class="kpi-val" id="admConectados">0</div><div class="kpi-sub" id="admSessoesSub">0 sessões ativas</div></div>
+          <div class="kpi"><div class="kpi-label">Produção 3D Total</div><div class="kpi-val" id="admProducaoTotal">0</div><div class="kpi-sub" id="admProducaoSub">0 em andamento</div></div>
+          <div class="kpi"><div class="kpi-label">Alertas de Segurança</div><div class="kpi-val" id="admAlertasSeg">0</div><div class="kpi-sub" id="admRecursosSub">0 MB</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Visão Geral dos Usuários &amp; Inspeção Individual</h2>
+            <button type="button" class="btn sm" id="btnRefreshAdmCentral">Atualizar Painel</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Usuário</th><th>Perfil</th><th>Status / 2FA</th><th>Último Login</th><th>Inspeção</th></tr></thead>
+              <tbody id="admUsersResumoBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="admUserDetailCard" class="card hidden">
+          <div class="card-head"><h2>Visão Individual do Usuário (Produção &amp; Recursos)</h2></div>
+          <div id="admUserDetailBody"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Monitoramento Transparente da Produção</h2>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <select id="admProdUser" style="width:auto;"><option value="">Todos os usuários</option></select>
+              <select id="admProdCat" style="width:auto;">
+                <option value="">Todas categorias</option>
+                <option value="estudio_3d">Estúdio 3D</option>
+                <option value="ia_modelagem">IA Modelagem 3D</option>
+                <option value="impressao">Impressão</option>
+                <option value="produtos">Produtos</option>
+                <option value="vendas">Vendas</option>
+              </select>
+              <input id="admProdTipo" type="text" placeholder="Operação..." style="width:130px;" />
+              <input id="admProdIni" type="date" style="width:auto;" />
+              <input id="admProdFim" type="date" style="width:auto;" />
+              <button type="button" class="btn sm primary" id="btnFiltrarProducao">Filtrar</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Usuário</th><th>Categoria</th><th>Operação</th><th>Item / Detalhes</th><th>Status</th></tr></thead>
+              <tbody id="admProdBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Sessões Conectadas (Encerramento Remoto)</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Usuário</th><th>Perfil</th><th>IP</th><th>Validade</th><th>Ação</th></tr></thead>
+                <tbody id="admSessoesBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Últimos Alertas de Segurança &amp; Bloqueios</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Data</th><th>Usuário</th><th>Evento</th><th>Recurso</th><th>Detalhes</th></tr></thead>
+                <tbody id="admAlertasBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. CENTRAL DE AUDITORIA E SEGURANÇA -->
+      <section id="view-auditoria" class="view">
+        <div class="card">
+          <div class="card-head">
+            <h2>Central de Auditoria e Segurança (Registros Imutáveis)</h2>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input id="audFilterUser" type="text" placeholder="Filtrar usuário..." style="width:140px;" />
+              <input id="audFilterAcao" type="text" placeholder="Filtrar ação..." style="width:140px;" />
+              <select id="audFilterRes" style="width:auto;">
+                <option value="">Todos resultados</option>
+                <option value="ok">Permitidos (ok)</option>
+                <option value="negado">Negados / Bloqueados</option>
+              </select>
+              <button type="button" class="btn sm primary" id="btnFiltrarAuditoria">Filtrar</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Usuário</th><th>Ação</th><th>Recurso</th><th>Resultado</th><th>IP</th><th>Detalhes</th></tr></thead>
+              <tbody id="secAuditBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Histórico de Acessos &amp; Detecção de Atividades Suspeitas</h2>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem;">
+              <input type="checkbox" id="audOnlySuspeitos" /> Mostrar apenas suspeitos
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Data</th><th>Usuário</th><th>Evento</th><th>IP</th><th>Resultado</th><th>Detalhes</th></tr></thead>
+              <tbody id="secAcessosBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 12. PRIVACIDADE, 2FA, COMPARTILHAMENTO, LIXEIRA & LGPD -->
+      <section id="view-privacidade" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Autenticação de Dois Fatores (2FA — TOTP)</h2></div>
+            <div id="priv2faStatus" style="margin-bottom:10px;"></div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn primary sm" id="btnIniciar2fa">Ativar 2FA (Google Authenticator / Authy)</button>
+              <button type="button" class="btn danger sm hidden" id="btnDesativar2fa">Desativar 2FA</button>
+            </div>
+            <div id="priv2faSetupBox" class="hidden" style="margin-top:12px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--soft);">
+              <div style="font-size:0.84rem;"><strong>1. Chave Secreta Base32:</strong> <code id="priv2faSecret"></code></div>
+              <div style="font-size:0.76rem; margin-top:4px; word-break:break-all;"><strong>URI otpauth:</strong> <code id="priv2faUri"></code></div>
+              <div style="font-size:0.78rem; margin-top:8px;"><strong>Códigos de Recuperação (guarde em local seguro — uso único):</strong><div id="priv2faRecovery" style="font-family:monospace; margin-top:4px;"></div></div>
+              <div style="display:flex; gap:6px; margin-top:10px;">
+                <input id="priv2faCodigo" type="text" inputmode="numeric" placeholder="Código de 6 dígitos" style="max-width:170px;" />
+                <button type="button" class="btn success sm" id="btnConfirmar2fa">Confirmar e Ativar 2FA</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Privacidade &amp; Conformidade LGPD</h2></div>
+            <div id="lgpdPoliticaBox" class="muted" style="font-size:0.84rem; line-height:1.55;"></div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+              <button type="button" class="btn primary sm" id="btnAceitarLgpd">Confirmar Ciência (LGPD)</button>
+              <button type="button" class="btn sm" id="btnExportarLgpd">📥 Exportar Meus Dados (JSON)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Compartilhamento Controlado de Projetos</h2></div>
+            <form id="compartForm" class="form-grid" style="margin-bottom:10px;" data-perm="compartilhamento.usar">
+              <div class="field">
+                <label for="compTipo">Tipo</label>
+                <select id="compTipo">
+                  <option value="recon3d">Projeto IA 3D</option>
+                  <option value="modelo_3d">Modelo Biblioteca 3D</option>
+                  <option value="produto">Produto</option>
+                </select>
+              </div>
+              <div class="field"><label for="compRecId">ID do item</label><input id="compRecId" type="number" min="1" required /></div>
+              <div class="field"><label for="compDestUser">Usuário destinatário</label><input id="compDestUser" type="text" required placeholder="username" /></div>
+              <div class="field">
+                <label for="compPerm">Nível</label>
+                <select id="compPerm">
+                  <option value="leitura">Somente visualização</option>
+                  <option value="edicao">Visualização e edição</option>
+                </select>
+              </div>
+              <div class="field" style="display:flex; align-items:flex-end;"><button type="submit" class="btn primary sm">Compartilhar</button></div>
+            </form>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Recurso</th><th>Origem → Destino</th><th>Nível</th><th>Data</th><th></th></tr></thead>
+                <tbody id="privCompBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Lixeira (Exclusão Reversível &amp; Recuperação)</h2></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Tipo</th><th>Item</th><th>Excluído em</th><th>Ação</th></tr></thead>
+                <tbody id="privLixeiraBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -1137,5 +1373,6 @@
 <script src="./offline_sync.js"></script>
 <script src="./app.js"></script>
 <script src="./recon3d.js"></script>
+<script src="./admin_security.js"></script>
 </body>
 </html>

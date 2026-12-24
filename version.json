@@ -1,10 +1,10 @@
 {
-  "version": "3.5.0",
+  "version": "3.6.0",
   "released_at": "2026-12-24",
   "notes": [
-    "NOVA FERRAMENTA NO ESTÚDIO 3D: 'IA Modelagem 3D por Imagens' — transforma fotos, múltiplos ângulos e vídeos em modelos 3D reais editáveis e prontos para impressão.",
-    "Visão computacional real (OpenCV + Pillow + NumPy + Trimesh): extração automática de quadros nítidos de vídeos, segmentação de contorno, detecção de furos internos, proporções e 4 motores de reconstrução 3D (Visual Hull Multi-Vista, CAD Funcional com furos, Revolução Axial e Profundidade/Relevo).",
-    "Fluxo passo a passo para leigos (8 passos) com comparação visual IMAGEM ORIGINAL × MODELO 3D RECONSTRUÍDO, edição em português ('criar furo de 5mm', 'arredondar cantos', 'aumentar altura'), simulação real de impressão/custos e TELA DE APROVAÇÃO OBRIGATÓRIA antes de gerar o arquivo .3MF validado.",
-    "Suporte nativo a geração, validação e reabertura de arquivos .3MF (OPC/XML em milímetros) compatíveis com OrcaSlicer, Bambu Studio, Anycubic Slicer Next, Creality Print e Cura."
+    "CONTA PRINCIPAL SUPERADMINISTRADOR: proprietário único com controle total, protegido contra alterações por qualquer outro usuário, com autenticação reforçada 2FA (TOTP RFC 6238).",
+    "ISOLAMENTO TOTAL MULTIUSUÁRIO (ANTI-IDOR): produtos, vendas, modelos 3D, fotos, vídeos, arquivos .3MF, relatórios e histórico/contexto da IA Ollama 100% isolados por usuário no backend e SQLite, com compartilhamento explícito auditado.",
+    "CENTRAL DE ADMINISTRAÇÃO & AUDITORIA: monitoramento transparente da produção por usuário/período/categoria, visão individual por usuário, encerramento remoto de sessões, permissões individuais por módulo, cotas de armazenamento/tarefas e detecção de acessos suspeitos.",
+    "CRIPTOGRAFIA EM REPOUSO, LIXEIRA REVERSÍVEL, BACKUP COMPLETO (.ZIP) E LGPD: segredos criptografados com chave local (Encrypt-then-MAC), recuperação de exclusões, pacote ZIP (banco + modelos 3D + projetos) e exportação de dados pessoais LGPD."
   ]
 }

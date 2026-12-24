@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Banco de Dados SQLite Persistente (modo WAL) + Backup Automático + Restauração.
+Banco de Dados SQLite Persistente (modo WAL) + Isolamento Multiusuário + 2FA +
+Criptografia de Segredos em Repouso + Auditoria Imutável + Backup Completo ZIP + LGPD.
 Armazena fisicamente no computador servidor todos os usuários, sessões, produtos,
 filamentos, fornecedores, pesquisas, preços históricos, vendas, relatórios,
-notificações, histórico/chat do agente IA, configurações, automações e auditoria.
+notificações, histórico/chat do agente IA, compartilhamentos, monitoramento de produção,
+configurações, automações e auditoria.
 """
 
 from __future__ import annotations
@@ -13,22 +15,38 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 from typing import Any
+import zipfile
 
 from .security import (
+    LIMITES_PADRAO_POR_PAPEL,
+    SecretVault,
+    eh_superadmin,
+    gerar_codigos_recuperacao,
     gerar_csrf_token,
+    gerar_segredo_totp,
     gerar_token_sessao,
+    gerar_uri_totp,
     hash_senha,
     hash_token,
+    obter_limites_usuario,
+    obter_permissoes_usuario,
+    pode_inspecionar_todos,
+    sanitizar_detalhes_auditoria,
     sanitizar_texto,
     validar_email,
     validar_papel,
+    validar_status_conta,
     validar_username,
+    verificar_codigo_totp,
     verificar_senha,
 )
+
 
 def carregar_dotenv(caminhos: list[Path]) -> None:
     """Carrega variáveis de ambiente de um arquivo .env sem sobrescrever variáveis já definidas."""
@@ -65,7 +83,7 @@ def obter_diretorio_app() -> Path:
 
 def obter_diretorio_dados() -> Path:
     """
-    Diretório PERSISTENTE de dados (banco SQLite, modelos 3D e backups).
+    Diretório PERSISTENTE de dados (banco SQLite, modelos 3D, projetos e backups).
     - Respeita P3D_DATA_DIR no ambiente/.env.
     - No modo instalado (Windows .exe): usa %LOCALAPPDATA%\\Plataforma3D\\dados
       para que atualizações e desinstalações NUNCA apaguem os dados do usuário.
@@ -118,6 +136,8 @@ DEFAULT_CONFIGS: dict[str, Any] = {
     "manutencao_padrao": 0.3,
     "perdas_padrao": 0.2,
     "backups_retencao": 14,
+    "lgpd_retencao_logs_dias": 365,
+    "politica_compartilhamento": "proprietario_ou_admin",
 }
 
 DEFAULT_AUTOMACOES = [
@@ -150,7 +170,7 @@ class _AutoCloseConnection(sqlite3.Connection):
 
 
 class Database:
-    """Camada de acesso ao SQLite thread-safe em modo WAL."""
+    """Camada de acesso ao SQLite thread-safe em modo WAL com isolamento multiusuário."""
 
     def __init__(self, db_path: Path | None = None, backup_dir: Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else DB_PATH
@@ -158,7 +178,9 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self.vault = SecretVault(self.db_path.parent / ".p3d_master.key")
         self._init_schema()
+        self._migrar_seguranca_v360()
         self._seed_defaults()
         self._migrar_legado_se_existir()
 
@@ -179,6 +201,11 @@ class Database:
     def _now(self) -> str:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    @staticmethod
+    def _colunas_tabela(conn: sqlite3.Connection, tabela: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({tabela})").fetchall()
+        return {str(r["name"]) for r in rows}
+
     def _init_schema(self) -> None:
         with self._write_lock, self.connect() as conn:
             conn.executescript(
@@ -189,11 +216,19 @@ class Database:
                     email TEXT NOT NULL UNIQUE,
                     nome_completo TEXT NOT NULL,
                     senha_hash TEXT NOT NULL,
-                    papel TEXT NOT NULL CHECK (papel IN ('ADMINISTRADOR', 'OPERADOR', 'CONSULTA')),
+                    papel TEXT NOT NULL CHECK (papel IN ('SUPERADMINISTRADOR', 'ADMINISTRADOR', 'OPERADOR', 'USUARIO', 'CONSULTA')),
                     ativo INTEGER NOT NULL DEFAULT 1,
+                    status_conta TEXT NOT NULL DEFAULT 'ativo' CHECK (status_conta IN ('ativo', 'bloqueado', 'suspenso', 'excluido')),
                     precisa_trocar_senha INTEGER NOT NULL DEFAULT 0,
                     tentativas_falhas INTEGER NOT NULL DEFAULT 0,
                     bloqueado_ate TEXT,
+                    permissoes_json TEXT NOT NULL DEFAULT '{}',
+                    limites_json TEXT NOT NULL DEFAULT '{}',
+                    totp_secret_enc TEXT DEFAULT '',
+                    totp_ativo INTEGER NOT NULL DEFAULT 0,
+                    totp_codigos_hash_json TEXT NOT NULL DEFAULT '[]',
+                    lgpd_aceite_em TEXT DEFAULT '',
+                    excluido_em TEXT,
                     criado_em TEXT NOT NULL,
                     ultimo_login TEXT
                 );
@@ -237,6 +272,7 @@ class Database:
                     margem_pct REAL NOT NULL DEFAULT 0,
                     rentabilidade_hora REAL NOT NULL DEFAULT 0,
                     ativo INTEGER NOT NULL DEFAULT 1,
+                    excluido_em TEXT,
                     criado_em TEXT NOT NULL,
                     atualizado_em TEXT NOT NULL
                 );
@@ -325,6 +361,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS relatorios (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
                     tipo TEXT NOT NULL,
                     titulo TEXT NOT NULL,
                     resumo TEXT NOT NULL,
@@ -349,6 +386,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS agente_historico (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
                     tipo_tarefa TEXT NOT NULL,
                     status TEXT NOT NULL,
                     resumo TEXT NOT NULL,
@@ -374,12 +412,13 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS ia_memoria (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
                     categoria TEXT NOT NULL DEFAULT 'geral',
                     chave TEXT NOT NULL,
                     conteudo TEXT NOT NULL,
                     fonte TEXT NOT NULL DEFAULT 'sistema',
                     escopo TEXT NOT NULL DEFAULT 'COMPARTILHADO'
-                        CHECK (escopo IN ('ADMIN_ONLY', 'COMPARTILHADO')),
+                        CHECK (escopo IN ('ADMIN_ONLY', 'COMPARTILHADO', 'PRIVADO_USUARIO')),
                     status TEXT NOT NULL DEFAULT 'ativo'
                         CHECK (status IN ('ativo', 'pendente_aprovacao', 'arquivado')),
                     confianca REAL NOT NULL DEFAULT 0.85,
@@ -470,6 +509,7 @@ class Database:
                     historico_edicoes_json TEXT NOT NULL DEFAULT '[]',
                     aprovado_por TEXT DEFAULT '',
                     aprovado_em TEXT DEFAULT '',
+                    excluido_em TEXT,
                     criado_em TEXT NOT NULL,
                     atualizado_em TEXT NOT NULL
                 );
@@ -500,6 +540,7 @@ class Database:
                     username TEXT DEFAULT 'sistema',
                     acao TEXT NOT NULL,
                     recurso TEXT NOT NULL,
+                    resultado TEXT NOT NULL DEFAULT 'ok',
                     ip TEXT DEFAULT '',
                     detalhes TEXT DEFAULT '',
                     criado_em TEXT NOT NULL
@@ -523,10 +564,230 @@ class Database:
                     tempo_estimado_h REAL NOT NULL DEFAULT 0,
                     material TEXT NOT NULL DEFAULT 'PLA',
                     impressora TEXT NOT NULL DEFAULT 'anycubic_kobra_x',
+                    excluido_em TEXT,
                     criado_em TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS compartilhamentos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recurso_tipo TEXT NOT NULL CHECK (recurso_tipo IN ('produto', 'modelo_3d', 'recon3d')),
+                    recurso_id INTEGER NOT NULL,
+                    proprietario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                    destinatario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                    permissao TEXT NOT NULL DEFAULT 'leitura' CHECK (permissao IN ('leitura', 'edicao')),
+                    criado_por TEXT NOT NULL,
+                    criado_em TEXT NOT NULL,
+                    UNIQUE(recurso_tipo, recurso_id, destinatario_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_compart_dest ON compartilhamentos(destinatario_id, recurso_tipo);
+
+                CREATE TABLE IF NOT EXISTS historico_acessos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    evento TEXT NOT NULL,
+                    ip TEXT DEFAULT '',
+                    user_agent TEXT DEFAULT '',
+                    resultado TEXT NOT NULL DEFAULT 'ok',
+                    suspeito INTEGER NOT NULL DEFAULT 0,
+                    detalhes TEXT DEFAULT '',
+                    criado_em TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_acessos_data ON historico_acessos(criado_em DESC);
+
+                CREATE TABLE IF NOT EXISTS producao_eventos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    tipo_operacao TEXT NOT NULL,
+                    categoria TEXT NOT NULL DEFAULT 'geral',
+                    recurso_tipo TEXT DEFAULT '',
+                    recurso_id INTEGER,
+                    titulo TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'concluido',
+                    detalhes TEXT DEFAULT '',
+                    criado_em TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_prod_ev_user ON producao_eventos(usuario_id, criado_em DESC);
                 """
             )
+
+    def _migrar_seguranca_v360(self) -> None:
+        """
+        Migração NÃO-DESTRUTIVA de bancos pré-v3.6.0 para suportar:
+        - SUPERADMINISTRADOR + USUARIO + status_conta + permissoes_json + limites_json + 2FA TOTP + LGPD
+        - Soft-delete (excluido_em) em produtos, estudio_modelos e recon3d_projetos
+        - Colunas usuario_id em relatorios/agente_historico/ia_memoria e resultado em logs_auditoria
+        - Criptografia em repouso de chaves API existentes
+        Preserva 100% das contas, senhas, projetos, modelos e históricos existentes!
+        """
+        with self._write_lock:
+            conn = self.connect()
+            try:
+                # 1. Verifica se a tabela usuarios precisa migrar o CHECK constraint de papel
+                row_ddl = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='usuarios'"
+                ).fetchone()
+                ddl = str(row_ddl["sql"] if row_ddl else "")
+                if "SUPERADMINISTRADOR" not in ddl:
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    cols_old = self._colunas_tabela(conn, "usuarios")
+                    conn.execute(
+                        """
+                        CREATE TABLE usuarios_v360 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            username TEXT NOT NULL UNIQUE,
+                            email TEXT NOT NULL UNIQUE,
+                            nome_completo TEXT NOT NULL,
+                            senha_hash TEXT NOT NULL,
+                            papel TEXT NOT NULL CHECK (papel IN ('SUPERADMINISTRADOR', 'ADMINISTRADOR', 'OPERADOR', 'USUARIO', 'CONSULTA')),
+                            ativo INTEGER NOT NULL DEFAULT 1,
+                            status_conta TEXT NOT NULL DEFAULT 'ativo' CHECK (status_conta IN ('ativo', 'bloqueado', 'suspenso', 'excluido')),
+                            precisa_trocar_senha INTEGER NOT NULL DEFAULT 0,
+                            tentativas_falhas INTEGER NOT NULL DEFAULT 0,
+                            bloqueado_ate TEXT,
+                            permissoes_json TEXT NOT NULL DEFAULT '{}',
+                            limites_json TEXT NOT NULL DEFAULT '{}',
+                            totp_secret_enc TEXT DEFAULT '',
+                            totp_ativo INTEGER NOT NULL DEFAULT 0,
+                            totp_codigos_hash_json TEXT NOT NULL DEFAULT '[]',
+                            lgpd_aceite_em TEXT DEFAULT '',
+                            excluido_em TEXT,
+                            criado_em TEXT NOT NULL,
+                            ultimo_login TEXT
+                        )
+                        """
+                    )
+                    rows_u = conn.execute("SELECT * FROM usuarios ORDER BY id ASC").fetchall()
+                    ja_promoveu = False
+                    for u in rows_u:
+                        ud = dict(u)
+                        papel_novo = str(ud.get("papel") or "OPERADOR").upper()
+                        if papel_novo == "ADMINISTRADOR" and not ja_promoveu:
+                            papel_novo = "SUPERADMINISTRADOR"
+                            ja_promoveu = True
+                        status_c = str(ud.get("status_conta") or ("ativo" if ud.get("ativo", 1) else "bloqueado"))
+                        conn.execute(
+                            """
+                            INSERT INTO usuarios_v360 (
+                                id, username, email, nome_completo, senha_hash, papel, ativo, status_conta,
+                                precisa_trocar_senha, tentativas_falhas, bloqueado_ate,
+                                permissoes_json, limites_json, totp_secret_enc, totp_ativo,
+                                totp_codigos_hash_json, lgpd_aceite_em, excluido_em, criado_em, ultimo_login
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ud["id"], ud["username"], ud["email"], ud["nome_completo"], ud["senha_hash"],
+                                papel_novo, int(ud.get("ativo", 1)), status_c,
+                                int(ud.get("precisa_trocar_senha", 0)), int(ud.get("tentativas_falhas", 0)),
+                                ud.get("bloqueado_ate"),
+                                ud.get("permissoes_json", "{}") if "permissoes_json" in cols_old else "{}",
+                                ud.get("limites_json", "{}") if "limites_json" in cols_old else "{}",
+                                ud.get("totp_secret_enc", "") if "totp_secret_enc" in cols_old else "",
+                                int(ud.get("totp_ativo", 0)) if "totp_ativo" in cols_old else 0,
+                                ud.get("totp_codigos_hash_json", "[]") if "totp_codigos_hash_json" in cols_old else "[]",
+                                ud.get("lgpd_aceite_em", "") if "lgpd_aceite_em" in cols_old else "",
+                                ud.get("excluido_em") if "excluido_em" in cols_old else None,
+                                ud["criado_em"], ud.get("ultimo_login"),
+                            ),
+                        )
+                    conn.execute("DROP TABLE usuarios")
+                    conn.execute("ALTER TABLE usuarios_v360 RENAME TO usuarios")
+                    conn.commit()
+                    conn.execute("PRAGMA foreign_keys=ON")
+
+                # 2. Garante que se existem usuários e nenhum SUPERADMINISTRADOR, promove o 1º ADMINISTRADOR
+                tot_u = int(conn.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0])
+                tot_sa = int(conn.execute("SELECT COUNT(*) FROM usuarios WHERE papel = 'SUPERADMINISTRADOR'").fetchone()[0])
+                if tot_u > 0 and tot_sa == 0:
+                    adm = conn.execute(
+                        "SELECT id FROM usuarios WHERE papel = 'ADMINISTRADOR' ORDER BY id ASC LIMIT 1"
+                    ).fetchone()
+                    if adm:
+                        conn.execute("UPDATE usuarios SET papel = 'SUPERADMINISTRADOR' WHERE id = ?", (adm["id"],))
+                        conn.commit()
+
+                # 3. Migra ia_memoria se não tiver PRIVADO_USUARIO ou usuario_id
+                row_mem_ddl = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='ia_memoria'"
+                ).fetchone()
+                mem_ddl = str(row_mem_ddl["sql"] if row_mem_ddl else "")
+                if "PRIVADO_USUARIO" not in mem_ddl:
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    cols_m = self._colunas_tabela(conn, "ia_memoria")
+                    conn.execute(
+                        """
+                        CREATE TABLE ia_memoria_v360 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+                            categoria TEXT NOT NULL DEFAULT 'geral',
+                            chave TEXT NOT NULL,
+                            conteudo TEXT NOT NULL,
+                            fonte TEXT NOT NULL DEFAULT 'sistema',
+                            escopo TEXT NOT NULL DEFAULT 'COMPARTILHADO'
+                                CHECK (escopo IN ('ADMIN_ONLY', 'COMPARTILHADO', 'PRIVADO_USUARIO')),
+                            status TEXT NOT NULL DEFAULT 'ativo'
+                                CHECK (status IN ('ativo', 'pendente_aprovacao', 'arquivado')),
+                            confianca REAL NOT NULL DEFAULT 0.85,
+                            acessos INTEGER NOT NULL DEFAULT 0,
+                            util_positivo INTEGER NOT NULL DEFAULT 0,
+                            util_negativo INTEGER NOT NULL DEFAULT 0,
+                            criado_por TEXT DEFAULT 'agente_ia',
+                            criado_em TEXT NOT NULL,
+                            atualizado_em TEXT NOT NULL,
+                            UNIQUE(categoria, chave, escopo)
+                        )
+                        """
+                    )
+                    old_rows = conn.execute("SELECT * FROM ia_memoria").fetchall()
+                    for r in old_rows:
+                        d = dict(r)
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO ia_memoria_v360 (
+                                id, usuario_id, categoria, chave, conteudo, fonte, escopo, status,
+                                confianca, acessos, util_positivo, util_negativo, criado_por, criado_em, atualizado_em
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                d["id"], d.get("usuario_id") if "usuario_id" in cols_m else None,
+                                d["categoria"], d["chave"], d["conteudo"], d["fonte"], d["escopo"], d["status"],
+                                d["confianca"], d["acessos"], d["util_positivo"], d["util_negativo"],
+                                d["criado_por"], d["criado_em"], d["atualizado_em"],
+                            ),
+                        )
+                    conn.execute("DROP TABLE ia_memoria")
+                    conn.execute("ALTER TABLE ia_memoria_v360 RENAME TO ia_memoria")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ia_memoria_status ON ia_memoria(status, escopo, atualizado_em DESC)")
+                    conn.commit()
+                    conn.execute("PRAGMA foreign_keys=ON")
+
+                # 4. Adiciona colunas incrementais de forma segura (idempotente)
+                alteracoes = [
+                    ("produtos", "excluido_em", "TEXT"),
+                    ("estudio_modelos", "excluido_em", "TEXT"),
+                    ("recon3d_projetos", "excluido_em", "TEXT"),
+                    ("relatorios", "usuario_id", "INTEGER REFERENCES usuarios(id) ON DELETE SET NULL"),
+                    ("agente_historico", "usuario_id", "INTEGER REFERENCES usuarios(id) ON DELETE SET NULL"),
+                    ("logs_auditoria", "resultado", "TEXT NOT NULL DEFAULT 'ok'"),
+                ]
+                for tab, col, definicao in alteracoes:
+                    if col not in self._colunas_tabela(conn, tab):
+                        conn.execute(f"ALTER TABLE {tab} ADD COLUMN {col} {definicao}")
+                conn.commit()
+
+                # 5. Criptografa em repouso qualquer chave de API legada em ia_colaboradores
+                colabs = conn.execute("SELECT id, api_key FROM ia_colaboradores WHERE api_key != ''").fetchall()
+                for c in colabs:
+                    chave = str(c["api_key"] or "")
+                    if chave and not chave.startswith("enc1$"):
+                        conn.execute(
+                            "UPDATE ia_colaboradores SET api_key = ? WHERE id = ?",
+                            (self.vault.criptografar(chave), c["id"]),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
 
     def _seed_defaults(self) -> None:
         agora = self._now()
@@ -538,10 +799,7 @@ class Database:
                 )
             for nome, chave_tarefa, ativa, intervalo in DEFAULT_AUTOMACOES:
                 conn.execute(
-                    """
-                    INSERT OR IGNORE INTO automacoes (nome, chave_tarefa, ativa, intervalo_minutos)
-                    VALUES (?, ?, ?, ?)
-                    """,
+                    "INSERT OR IGNORE INTO automacoes (nome, chave_tarefa, ativa, intervalo_minutos) VALUES (?, ?, ?, ?)",
                     (nome, chave_tarefa, 1 if ativa else 0, intervalo),
                 )
             for nome, url, tipo in DEFAULT_FORNECEDORES:
@@ -574,6 +832,8 @@ class Database:
                 with legado_csv.open("r", encoding="utf-8-sig", newline="") as f:
                     rows = list(csv.DictReader(f, delimiter=";"))
                 with self._write_lock, self.connect() as conn:
+                    sa = conn.execute("SELECT id FROM usuarios WHERE papel = 'SUPERADMINISTRADOR' LIMIT 1").fetchone()
+                    owner_id = int(sa["id"]) if sa else None
                     for r in rows:
                         nome = sanitizar_texto(r.get("nome_peca") or "Peça importada", 120)
                         preco = float(r.get("preco") or 0)
@@ -585,11 +845,11 @@ class Database:
                         conn.execute(
                             """
                             INSERT INTO produtos (
-                                nome, categoria, descricao, canal, custo_total, preco_venda,
+                                usuario_id, nome, categoria, descricao, canal, custo_total, preco_venda,
                                 lucro_liquido, margem_pct, criado_em, atualizado_em
-                            ) VALUES (?, 'Importado', 'Importado do histórico legado', ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, 'Importado', 'Importado do histórico legado', ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (nome, canal, custo, preco, lucro, margem, dt, dt),
+                            (owner_id, nome, canal, custo, preco, lucro, margem, dt, dt),
                         )
             except Exception:
                 pass
@@ -634,11 +894,53 @@ class Database:
             )
 
     # ------------------------------------------------------------------
-    # Usuários e Autenticação (Argon2id / scrypt + Lockout + Sessões)
+    # Usuários, Superadmin, 2FA (TOTP), Sessões e Acessos
     # ------------------------------------------------------------------
+    @staticmethod
+    def _serializar_usuario(row: sqlite3.Row | dict) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            perms = json.loads(d.get("permissoes_json") or "{}")
+            if not isinstance(perms, dict):
+                perms = {}
+        except json.JSONDecodeError:
+            perms = {}
+        try:
+            lims = json.loads(d.get("limites_json") or "{}")
+            if not isinstance(lims, dict):
+                lims = {}
+        except json.JSONDecodeError:
+            lims = {}
+        out = {
+            "id": d["id"],
+            "username": d["username"],
+            "email": d["email"],
+            "nome_completo": d["nome_completo"],
+            "papel": d["papel"],
+            "ativo": bool(d.get("ativo", 1)),
+            "status_conta": d.get("status_conta") or ("ativo" if d.get("ativo", 1) else "bloqueado"),
+            "precisa_trocar_senha": bool(d.get("precisa_trocar_senha", 0)),
+            "tentativas_falhas": int(d.get("tentativas_falhas") or 0),
+            "bloqueado_ate": d.get("bloqueado_ate"),
+            "permissoes": perms,
+            "limites": obter_limites_usuario({"papel": d["papel"], "limites": lims}),
+            "totp_ativo": bool(d.get("totp_ativo", 0)),
+            "lgpd_aceite_em": d.get("lgpd_aceite_em") or "",
+            "excluido_em": d.get("excluido_em"),
+            "criado_em": d.get("criado_em"),
+            "ultimo_login": d.get("ultimo_login"),
+        }
+        out["permissoes_efetivas"] = sorted(obter_permissoes_usuario(out))
+        return out
+
     def contar_usuarios(self) -> int:
         with self.connect() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0])
+            return int(conn.execute("SELECT COUNT(*) FROM usuarios WHERE excluido_em IS NULL").fetchone()[0])
+
+    def obter_usuario_por_id(self, usuario_id: int) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM usuarios WHERE id = ?", (int(usuario_id),)).fetchone()
+        return self._serializar_usuario(row) if row else None
 
     def criar_usuario(
         self,
@@ -646,8 +948,12 @@ class Database:
         email: str,
         nome_completo: str,
         senha: str,
-        papel: str = "OPERADOR",
+        papel: str = "USUARIO",
+        *,
         precisa_trocar_senha: bool = False,
+        permissoes: dict | None = None,
+        limites: dict | None = None,
+        criador: dict | None = None,
     ) -> dict:
         u = validar_username(username)
         e = validar_email(email)
@@ -657,36 +963,81 @@ class Database:
             raise ValueError("Informe o nome completo do usuário.")
         s_hash = hash_senha(senha)
         agora = self._now()
+
         with self._write_lock, self.connect() as conn:
-            if p == "ADMINISTRADOR":
-                ja_existe_admin = conn.execute(
-                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'ADMINISTRADOR'"
-                ).fetchone()[0]
-                if ja_existe_admin > 0:
+            if p == "SUPERADMINISTRADOR":
+                ja_existe_sa = int(conn.execute(
+                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'SUPERADMINISTRADOR' AND excluido_em IS NULL"
+                ).fetchone()[0])
+                if ja_existe_sa > 0:
                     raise ValueError(
-                        "Apenas 1 ADMINISTRADOR principal é permitido no sistema. "
-                        "Cadastre novos usuários como OPERADOR ou CONSULTA."
+                        "Somente o proprietário principal pode ter a conta SUPERADMINISTRADOR."
                     )
+            if p == "ADMINISTRADOR" and criador is not None and not eh_superadmin(criador):
+                raise PermissionError("Somente o SUPERADMINISTRADOR pode criar contas de ADMINISTRADOR.")
+
+            perms_json = json.dumps(permissoes if isinstance(permissoes, dict) else {}, ensure_ascii=False)
+            lim_pad = dict(LIMITES_PADRAO_POR_PAPEL.get(p, LIMITES_PADRAO_POR_PAPEL["USUARIO"]))
+            if isinstance(limites, dict):
+                for k in ("max_armazenamento_mb", "max_tarefas_dia"):
+                    if k in limites and limites[k] is not None:
+                        lim_pad[k] = max(1, int(limites[k]))
+            lim_json = json.dumps(lim_pad, ensure_ascii=False)
+
             try:
                 cur = conn.execute(
                     """
                     INSERT INTO usuarios (
-                        username, email, nome_completo, senha_hash, papel, ativo,
-                        precisa_trocar_senha, criado_em
-                    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                        username, email, nome_completo, senha_hash, papel, ativo, status_conta,
+                        precisa_trocar_senha, permissoes_json, limites_json, criado_em
+                    ) VALUES (?, ?, ?, ?, ?, 1, 'ativo', ?, ?, ?, ?)
                     """,
-                    (u, e, n, s_hash, p, 1 if precisa_trocar_senha else 0, agora),
+                    (u, e, n, s_hash, p, 1 if precisa_trocar_senha else 0, perms_json, lim_json, agora),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Nome de usuário ou e-mail já cadastrado.") from exc
-            uid = cur.lastrowid
-            row = conn.execute(
-                "SELECT id, username, email, nome_completo, papel, ativo, precisa_trocar_senha, criado_em, ultimo_login FROM usuarios WHERE id = ?",
-                (uid,),
-            ).fetchone()
-        return dict(row)
+            row = conn.execute("SELECT * FROM usuarios WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return self._serializar_usuario(row)
 
-    def autenticar(self, login_id: str, senha: str, ip: str = "", user_agent: str = "") -> dict:
+    def _registrar_acesso_conn(
+        self,
+        conn: sqlite3.Connection,
+        usuario_id: int | None,
+        username: str,
+        evento: str,
+        ip: str,
+        user_agent: str,
+        resultado: str,
+        suspeito: bool = False,
+        detalhes: str = "",
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO historico_acessos (
+                usuario_id, username, evento, ip, user_agent, resultado, suspeito, detalhes, criado_em
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                usuario_id,
+                sanitizar_texto(username, 64),
+                sanitizar_texto(evento, 60),
+                sanitizar_texto(ip, 64),
+                sanitizar_texto(user_agent, 200),
+                sanitizar_texto(resultado, 30),
+                1 if suspeito else 0,
+                sanitizar_detalhes_auditoria(detalhes, 300),
+                self._now(),
+            ),
+        )
+
+    def autenticar(
+        self,
+        login_id: str,
+        senha: str,
+        ip: str = "",
+        user_agent: str = "",
+        totp_codigo: str = "",
+    ) -> dict:
         ident = str(login_id or "").strip().lower()
         if not ident or not senha:
             raise ValueError("Informe usuário/e-mail e senha.")
@@ -697,14 +1048,24 @@ class Database:
                 (ident, ident),
             ).fetchone()
             if not row:
-                self._registrar_auditoria_conn(conn, None, ident, "login_falhou", "auth", ip, "Usuário inexistente")
+                self._registrar_auditoria_conn(conn, None, ident, "login_falhou", "auth", ip, "Usuário inexistente", resultado="negado")
+                self._registrar_acesso_conn(conn, None, ident, "login", ip, user_agent, "negado", True, "Usuário inexistente")
                 conn.commit()
                 raise ValueError("Usuário ou senha inválidos.")
 
-            if not row["ativo"]:
-                self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_bloqueado", "auth", ip, "Conta desativada")
+            status_c = str(row["status_conta"] or ("ativo" if row["ativo"] else "bloqueado"))
+            if row["excluido_em"] or status_c == "excluido":
+                self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_bloqueado", "auth", ip, "Conta excluída", resultado="negado")
+                self._registrar_acesso_conn(conn, row["id"], row["username"], "login", ip, user_agent, "negado", True, "Conta excluída")
                 conn.commit()
-                raise ValueError("Conta desativada. Procure o administrador.")
+                raise ValueError("Esta conta foi encerrada. Procure o SUPERADMINISTRADOR.")
+
+            if not row["ativo"] or status_c in ("bloqueado", "suspenso"):
+                msg_st = "Conta suspensa temporariamente." if status_c == "suspenso" else "Conta bloqueada ou desativada."
+                self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_bloqueado", "auth", ip, msg_st, resultado="negado")
+                self._registrar_acesso_conn(conn, row["id"], row["username"], "login", ip, user_agent, "negado", True, msg_st)
+                conn.commit()
+                raise ValueError(f"{msg_st} Procure o SUPERADMINISTRADOR.")
 
             bloqueado_ate = row["bloqueado_ate"]
             if bloqueado_ate:
@@ -726,15 +1087,75 @@ class Database:
                     "UPDATE usuarios SET tentativas_falhas = ?, bloqueado_ate = ? WHERE id = ?",
                     (tentativas, novo_bloq, row["id"]),
                 )
-                self._registrar_auditoria_conn(
-                    conn, row["id"], row["username"], "login_falhou", "auth", ip, f"Tentativa {tentativas}/{MAX_LOGIN_TENTATIVAS}"
-                )
+                suspeito = tentativas >= 3
+                det = f"Senha inválida ({tentativas}/{MAX_LOGIN_TENTATIVAS})"
+                self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_falhou", "auth", ip, det, resultado="negado")
+                self._registrar_acesso_conn(conn, row["id"], row["username"], "login", ip, user_agent, "negado", suspeito, det)
+                if novo_bloq:
+                    # Alerta de segurança para o SUPERADMINISTRADOR
+                    sa = conn.execute("SELECT id FROM usuarios WHERE papel = 'SUPERADMINISTRADOR' LIMIT 1").fetchone()
+                    if sa:
+                        conn.execute(
+                            """
+                            INSERT INTO notificacoes (usuario_id, categoria, prioridade, titulo, descricao, link_detalhe, lida, criado_em)
+                            VALUES (?, 'seguranca', 'alta', ?, ?, '#auditoria', 0, ?)
+                            """,
+                            (
+                                sa["id"],
+                                f"Tentativas excessivas de login: {row['username']}",
+                                f"Conta bloqueada temporariamente por {BLOQUEIO_MINUTOS} min após {tentativas} tentativas falhas do IP {ip}.",
+                                self._now(),
+                            ),
+                        )
                 conn.commit()
                 if novo_bloq:
                     raise ValueError(f"Conta bloqueada por {BLOQUEIO_MINUTOS} minutos após {MAX_LOGIN_TENTATIVAS} tentativas inválidas.")
                 raise ValueError("Usuário ou senha inválidos.")
 
-            # Login válido
+            # Verificação 2FA (TOTP RFC 6238 ou código de recuperação único)
+            if int(row["totp_ativo"] or 0) == 1 and row["totp_secret_enc"]:
+                cod_in = str(totp_codigo or "").strip()
+                if not cod_in:
+                    conn.commit()
+                    return {
+                        "requer_2fa": True,
+                        "mensagem": "Autenticação de dois fatores (2FA) ativa. Informe o código de 6 dígitos do aplicativo autenticador ou um código de recuperação.",
+                    }
+                segredo = self.vault.descriptografar(row["totp_secret_enc"])
+                ok_2fa = verificar_codigo_totp(segredo, cod_in, window=1)
+                usou_rec = False
+                if not ok_2fa:
+                    # Tenta código de recuperação de uso único
+                    try:
+                        hashes_rec = json.loads(row["totp_codigos_hash_json"] or "[]")
+                    except json.JSONDecodeError:
+                        hashes_rec = []
+                    h_cand = hash_token(cod_in.upper().replace("-", "").replace(" ", ""))
+                    if h_cand in hashes_rec:
+                        ok_2fa = True
+                        usou_rec = True
+                        hashes_rec.remove(h_cand)
+                        conn.execute(
+                            "UPDATE usuarios SET totp_codigos_hash_json = ? WHERE id = ?",
+                            (json.dumps(hashes_rec), row["id"]),
+                        )
+                if not ok_2fa:
+                    self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_2fa_falhou", "auth", ip, "Código 2FA inválido", resultado="negado")
+                    self._registrar_acesso_conn(conn, row["id"], row["username"], "login_2fa", ip, user_agent, "negado", True, "Código 2FA inválido")
+                    conn.commit()
+                    raise ValueError("Código 2FA inválido ou expirado.")
+                if usou_rec:
+                    self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_2fa_recuperacao", "auth", ip, "Código de recuperação utilizado", resultado="ok")
+
+            # Detecta login de IP novo/incomum para sinalização transparente
+            ips_previos = [
+                r["ip"] for r in conn.execute(
+                    "SELECT DISTINCT ip FROM historico_acessos WHERE usuario_id = ? AND resultado = 'ok' ORDER BY id DESC LIMIT 10",
+                    (row["id"],),
+                ).fetchall()
+            ]
+            ip_novo = bool(ips_previos and ip and ip not in ips_previos)
+
             agora = self._now()
             expira = (datetime.now() + timedelta(hours=SESSAO_HORAS)).strftime("%Y-%m-%d %H:%M:%S")
             token_cookie, token_h = gerar_token_sessao()
@@ -750,18 +1171,15 @@ class Database:
                 """,
                 (token_h, row["id"], csrf, sanitizar_texto(ip, 64), sanitizar_texto(user_agent, 200), agora, expira),
             )
-            self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_sucesso", "auth", ip, "Sessão iniciada")
+            det_ok = "Sessão iniciada (IP novo)" if ip_novo else "Sessão iniciada"
+            self._registrar_auditoria_conn(conn, row["id"], row["username"], "login_sucesso", "auth", ip, det_ok, resultado="ok")
+            self._registrar_acesso_conn(conn, row["id"], row["username"], "login", ip, user_agent, "ok", ip_novo, det_ok)
+            user_ser = self._serializar_usuario(row)
             return {
+                "requer_2fa": False,
                 "token": token_cookie,
                 "csrf_token": csrf,
-                "usuario": {
-                    "id": row["id"],
-                    "username": row["username"],
-                    "email": row["email"],
-                    "nome_completo": row["nome_completo"],
-                    "papel": row["papel"],
-                    "precisa_trocar_senha": bool(row["precisa_trocar_senha"]),
-                },
+                "usuario": user_ser,
             }
 
     def obter_sessao(self, token_cookie: str) -> dict | None:
@@ -771,15 +1189,19 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT s.id AS sessao_id, s.csrf_token, s.expira_em,
-                       u.id, u.username, u.email, u.nome_completo, u.papel, u.ativo, u.precisa_trocar_senha
+                SELECT s.id AS sessao_id, s.csrf_token, s.expira_em, s.ip AS sessao_ip, s.criado_em AS sessao_criada_em,
+                       u.*
                 FROM sessoes s
                 JOIN usuarios u ON u.id = s.usuario_id
                 WHERE s.token_hash = ?
                 """,
                 (th,),
             ).fetchone()
-        if not row or not row["ativo"]:
+        if not row:
+            return None
+        status_c = str(row["status_conta"] or ("ativo" if row["ativo"] else "bloqueado"))
+        if not row["ativo"] or status_c != "ativo" or row["excluido_em"]:
+            self.encerrar_sessao(token_cookie)
             return None
         try:
             if datetime.now() > datetime.strptime(row["expira_em"], "%Y-%m-%d %H:%M:%S"):
@@ -790,14 +1212,7 @@ class Database:
         return {
             "sessao_id": row["sessao_id"],
             "csrf_token": row["csrf_token"],
-            "usuario": {
-                "id": row["id"],
-                "username": row["username"],
-                "email": row["email"],
-                "nome_completo": row["nome_completo"],
-                "papel": row["papel"],
-                "precisa_trocar_senha": bool(row["precisa_trocar_senha"]),
-            },
+            "usuario": self._serializar_usuario(row),
         }
 
     def encerrar_sessao(self, token_cookie: str) -> None:
@@ -806,134 +1221,403 @@ class Database:
         with self._write_lock, self.connect() as conn:
             conn.execute("DELETE FROM sessoes WHERE token_hash = ?", (hash_token(token_cookie),))
 
-    def invalidar_sessoes_usuario(self, usuario_id: int) -> None:
+    def encerrar_sessao_por_id(self, sessao_id: int) -> bool:
         with self._write_lock, self.connect() as conn:
-            conn.execute("DELETE FROM sessoes WHERE usuario_id = ?", (usuario_id,))
+            cur = conn.execute("DELETE FROM sessoes WHERE id = ?", (int(sessao_id),))
+            return cur.rowcount > 0
 
-    def listar_usuarios(self) -> list[dict]:
+    def invalidar_sessoes_usuario(self, usuario_id: int) -> int:
+        with self._write_lock, self.connect() as conn:
+            cur = conn.execute("DELETE FROM sessoes WHERE usuario_id = ?", (int(usuario_id),))
+            return int(cur.rowcount)
+
+    def listar_sessoes_ativas(self, usuario_id: int | None = None) -> list[dict]:
+        agora = self._now()
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, username, email, nome_completo, papel, ativo,
-                       precisa_trocar_senha, tentativas_falhas, bloqueado_ate, criado_em, ultimo_login
-                FROM usuarios ORDER BY id ASC
-                """
-            ).fetchall()
+            if usuario_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT s.id, s.usuario_id, u.username, u.nome_completo, u.papel, s.ip, s.user_agent, s.criado_em, s.expira_em
+                    FROM sessoes s
+                    JOIN usuarios u ON u.id = s.usuario_id
+                    WHERE s.usuario_id = ? AND s.expira_em > ?
+                    ORDER BY s.id DESC
+                    """,
+                    (int(usuario_id), agora),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT s.id, s.usuario_id, u.username, u.nome_completo, u.papel, s.ip, s.user_agent, s.criado_em, s.expira_em
+                    FROM sessoes s
+                    JOIN usuarios u ON u.id = s.usuario_id
+                    WHERE s.expira_em > ?
+                    ORDER BY s.id DESC
+                    """,
+                    (agora,),
+                ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- 2FA TOTP (Setup, Ativação e Desativação) ----
+    def iniciar_configuracao_2fa(self, usuario_id: int) -> dict[str, Any]:
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT id, username, totp_ativo FROM usuarios WHERE id = ?", (int(usuario_id),)).fetchone()
+            if not row:
+                raise ValueError("Usuário não encontrado.")
+            segredo = gerar_segredo_totp()
+            codigos, hashes = gerar_codigos_recuperacao(8)
+            conn.execute(
+                """
+                UPDATE usuarios
+                SET totp_secret_enc = ?, totp_ativo = 0, totp_codigos_hash_json = ?
+                WHERE id = ?
+                """,
+                (self.vault.criptografar(segredo), json.dumps(hashes), int(usuario_id)),
+            )
+        return {
+            "segredo": segredo,
+            "otpauth_uri": gerar_uri_totp(row["username"], segredo),
+            "codigos_recuperacao": codigos,
+            "instrucao": "Adicione o segredo no Google Authenticator, Authy ou Bitwarden e confirme com o código de 6 dígitos.",
+        }
+
+    def confirmar_ativacao_2fa(self, usuario_id: int, codigo: str) -> dict[str, Any]:
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT totp_secret_enc FROM usuarios WHERE id = ?", (int(usuario_id),)).fetchone()
+            if not row or not row["totp_secret_enc"]:
+                raise ValueError("Inicie a configuração do 2FA antes de confirmar.")
+            segredo = self.vault.descriptografar(row["totp_secret_enc"])
+            if not verificar_codigo_totp(segredo, codigo, window=1):
+                raise ValueError("Código 2FA incorreto. Verifique o horário do celular e tente novamente.")
+            conn.execute("UPDATE usuarios SET totp_ativo = 1 WHERE id = ?", (int(usuario_id),))
+        return {"ok": True, "totp_ativo": True}
+
+    def desativar_2fa(self, usuario_id: int) -> dict[str, Any]:
+        with self._write_lock, self.connect() as conn:
+            conn.execute(
+                "UPDATE usuarios SET totp_ativo = 0, totp_secret_enc = '', totp_codigos_hash_json = '[]' WHERE id = ?",
+                (int(usuario_id),),
+            )
+        return {"ok": True, "totp_ativo": False}
+
+    def registrar_aceite_lgpd(self, usuario_id: int) -> str:
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            conn.execute("UPDATE usuarios SET lgpd_aceite_em = ? WHERE id = ?", (agora, int(usuario_id)))
+        return agora
+
+    def listar_usuarios(self, *, incluir_excluidos: bool = False) -> list[dict]:
+        with self.connect() as conn:
+            if incluir_excluidos:
+                rows = conn.execute("SELECT * FROM usuarios ORDER BY id ASC").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM usuarios WHERE excluido_em IS NULL ORDER BY id ASC").fetchall()
+        return [self._serializar_usuario(r) for r in rows]
 
     def atualizar_usuario(
         self,
         usuario_id: int,
         *,
+        executor: dict | None = None,
         nome_completo: str | None = None,
         email: str | None = None,
         papel: str | None = None,
         ativo: bool | None = None,
+        status_conta: str | None = None,
         nova_senha: str | None = None,
         desbloquear: bool = False,
         precisa_trocar_senha: bool | None = None,
+        permissoes: dict | None = None,
+        limites: dict | None = None,
+        excluir_reversivel: bool | None = None,
     ) -> dict:
-        campos: list[str] = []
-        valores: list[Any] = []
-        invalidar_sessoes = False
-
-        if nome_completo is not None:
-            n = sanitizar_texto(nome_completo, 120)
-            if not n:
-                raise ValueError("Nome completo não pode ficar vazio.")
-            campos.append("nome_completo = ?")
-            valores.append(n)
-        if email is not None:
-            campos.append("email = ?")
-            valores.append(validar_email(email))
-        if papel is not None:
-            campos.append("papel = ?")
-            valores.append(validar_papel(papel))
-        if ativo is not None:
-            campos.append("ativo = ?")
-            valores.append(1 if ativo else 0)
-            if not ativo:
-                invalidar_sessoes = True
-        if nova_senha is not None and nova_senha != "":
-            campos.append("senha_hash = ?")
-            valores.append(hash_senha(nova_senha))
-            campos.append("tentativas_falhas = 0")
-            campos.append("bloqueado_ate = NULL")
-            invalidar_sessoes = True
-        if desbloquear:
-            campos.append("tentativas_falhas = 0")
-            campos.append("bloqueado_ate = NULL")
-        if precisa_trocar_senha is not None:
-            campos.append("precisa_trocar_senha = ?")
-            valores.append(1 if precisa_trocar_senha else 0)
-
-        if not campos:
-            raise ValueError("Nenhuma alteração informada.")
-
-        valores.append(usuario_id)
         with self._write_lock, self.connect() as conn:
-            # Proteção: apenas 1 administrador permitido no sistema
-            if papel is not None and papel.upper() == "ADMINISTRADOR":
-                outro_admin = conn.execute(
-                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'ADMINISTRADOR' AND id != ?",
-                    (usuario_id,),
-                ).fetchone()[0]
-                if outro_admin > 0:
-                    raise ValueError("Apenas o administrador principal pode ter o perfil ADMINISTRADOR.")
-            # Proteção: não deixar o sistema sem nenhum administrador ativo
-            if ativo is False or (papel is not None and papel.upper() != "ADMINISTRADOR"):
-                admins = conn.execute(
-                    "SELECT COUNT(*) FROM usuarios WHERE papel = 'ADMINISTRADOR' AND ativo = 1 AND id != ?",
-                    (usuario_id,),
-                ).fetchone()[0]
-                if admins == 0:
-                    raise ValueError("O sistema precisa manter pelo menos um ADMINISTRADOR ativo.")
+            alvo = conn.execute("SELECT * FROM usuarios WHERE id = ?", (int(usuario_id),)).fetchone()
+            if not alvo:
+                raise ValueError("Usuário não encontrado.")
+
+            alvo_eh_sa = str(alvo["papel"]).upper() == "SUPERADMINISTRADOR"
+            exec_eh_sa = executor is None or eh_superadmin(executor)
+            exec_proprio = executor is not None and int(executor["id"]) == int(usuario_id)
+
+            # PROTEÇÃO ABSOLUTA DO PROPRIETÁRIO (SUPERADMINISTRADOR)
+            if alvo_eh_sa and not exec_eh_sa:
+                raise PermissionError("Nenhum usuário pode alterar a conta, permissões ou configurações do SUPERADMINISTRADOR.")
+
+            campos: list[str] = []
+            valores: list[Any] = []
+            invalidar_sessoes = False
+
+            if nome_completo is not None:
+                n = sanitizar_texto(nome_completo, 120)
+                if not n:
+                    raise ValueError("Nome completo não pode ficar vazio.")
+                campos.append("nome_completo = ?")
+                valores.append(n)
+            if email is not None:
+                campos.append("email = ?")
+                valores.append(validar_email(email))
+            if papel is not None:
+                p_novo = validar_papel(papel)
+                if alvo_eh_sa and p_novo != "SUPERADMINISTRADOR":
+                    raise ValueError("Não é permitido rebaixar a conta principal de SUPERADMINISTRADOR.")
+                if p_novo == "SUPERADMINISTRADOR" and not alvo_eh_sa:
+                    raise ValueError("Somente o proprietário principal pode ter o perfil SUPERADMINISTRADOR.")
+                if p_novo == "ADMINISTRADOR" and not exec_eh_sa:
+                    raise PermissionError("Somente o SUPERADMINISTRADOR pode atribuir o perfil ADMINISTRADOR.")
+                campos.append("papel = ?")
+                valores.append(p_novo)
+            if status_conta is not None:
+                sc = validar_status_conta(status_conta)
+                if alvo_eh_sa and sc != "ativo":
+                    raise ValueError("Não é permitido bloquear, suspender ou excluir a conta do SUPERADMINISTRADOR.")
+                campos.append("status_conta = ?")
+                valores.append(sc)
+                campos.append("ativo = ?")
+                valores.append(1 if sc == "ativo" else 0)
+                if sc == "excluido":
+                    campos.append("excluido_em = ?")
+                    valores.append(self._now())
+                else:
+                    campos.append("excluido_em = NULL")
+                if sc != "ativo":
+                    invalidar_sessoes = True
+            elif ativo is not None:
+                if alvo_eh_sa and not ativo:
+                    raise ValueError("Não é permitido desativar a conta do SUPERADMINISTRADOR.")
+                campos.append("ativo = ?")
+                valores.append(1 if ativo else 0)
+                campos.append("status_conta = ?")
+                valores.append("ativo" if ativo else "bloqueado")
+                if not ativo:
+                    invalidar_sessoes = True
+
+            if excluir_reversivel is True:
+                if alvo_eh_sa:
+                    raise ValueError("Não é permitido excluir a conta do SUPERADMINISTRADOR.")
+                campos.append("ativo = 0")
+                campos.append("status_conta = 'excluido'")
+                campos.append("excluido_em = ?")
+                valores.append(self._now())
+                invalidar_sessoes = True
+            elif excluir_reversivel is False:
+                campos.append("ativo = 1")
+                campos.append("status_conta = 'ativo'")
+                campos.append("excluido_em = NULL")
+
+            if nova_senha is not None and nova_senha != "":
+                campos.append("senha_hash = ?")
+                valores.append(hash_senha(nova_senha))
+                campos.append("tentativas_falhas = 0")
+                campos.append("bloqueado_ate = NULL")
+                invalidar_sessoes = True
+
+            if desbloquear:
+                campos.append("tentativas_falhas = 0")
+                campos.append("bloqueado_ate = NULL")
+                if alvo["status_conta"] in ("bloqueado", "suspenso") and not alvo["excluido_em"]:
+                    campos.append("ativo = 1")
+                    campos.append("status_conta = 'ativo'")
+
+            if precisa_trocar_senha is not None:
+                campos.append("precisa_trocar_senha = ?")
+                valores.append(1 if precisa_trocar_senha else 0)
+
+            if permissoes is not None:
+                if not exec_eh_sa:
+                    raise PermissionError("Somente o SUPERADMINISTRADOR pode editar permissões individuais.")
+                if not isinstance(permissoes, dict):
+                    raise ValueError("Permissões devem ser enviadas em formato de objeto.")
+                campos.append("permissoes_json = ?")
+                valores.append(json.dumps(permissoes, ensure_ascii=False))
+
+            if limites is not None:
+                if not exec_eh_sa:
+                    raise PermissionError("Somente o SUPERADMINISTRADOR pode definir limites de uso.")
+                if not isinstance(limites, dict):
+                    raise ValueError("Limites inválidos.")
+                lim_ok = {}
+                for k in ("max_armazenamento_mb", "max_tarefas_dia"):
+                    if k in limites and limites[k] is not None:
+                        lim_ok[k] = max(1, int(limites[k]))
+                campos.append("limites_json = ?")
+                valores.append(json.dumps(lim_ok, ensure_ascii=False))
+
+            if not campos:
+                raise ValueError("Nenhuma alteração informada.")
+
+            if alvo_eh_sa and not exec_proprio and not exec_eh_sa:
+                raise PermissionError("Acesso negado.")
+
+            valores.append(int(usuario_id))
             try:
                 conn.execute(f"UPDATE usuarios SET {', '.join(campos)} WHERE id = ?", valores)
             except sqlite3.IntegrityError as exc:
                 raise ValueError("E-mail já está em uso por outro usuário.") from exc
             if invalidar_sessoes:
-                conn.execute("DELETE FROM sessoes WHERE usuario_id = ?", (usuario_id,))
-            row = conn.execute(
-                "SELECT id, username, email, nome_completo, papel, ativo, precisa_trocar_senha, criado_em, ultimo_login FROM usuarios WHERE id = ?",
-                (usuario_id,),
-            ).fetchone()
-            if not row:
-                raise ValueError("Usuário não encontrado.")
-        return dict(row)
+                conn.execute("DELETE FROM sessoes WHERE usuario_id = ?", (int(usuario_id),))
+            row = conn.execute("SELECT * FROM usuarios WHERE id = ?", (int(usuario_id),)).fetchone()
+        return self._serializar_usuario(row)
 
     # ------------------------------------------------------------------
-    # Auditoria e Notificações
+    # Auditoria, Histórico de Acessos, Produção e Notificações
     # ------------------------------------------------------------------
     def _registrar_auditoria_conn(
-        self, conn: sqlite3.Connection, usuario_id: int | None, username: str, acao: str, recurso: str, ip: str, detalhes: str
+        self,
+        conn: sqlite3.Connection,
+        usuario_id: int | None,
+        username: str,
+        acao: str,
+        recurso: str,
+        ip: str,
+        detalhes: str,
+        resultado: str = "ok",
     ) -> None:
         conn.execute(
             """
-            INSERT INTO logs_auditoria (usuario_id, username, acao, recurso, ip, detalhes, criado_em)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO logs_auditoria (usuario_id, username, acao, recurso, resultado, ip, detalhes, criado_em)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 usuario_id,
                 sanitizar_texto(username, 64),
                 sanitizar_texto(acao, 80),
                 sanitizar_texto(recurso, 80),
+                sanitizar_texto(resultado, 24),
                 sanitizar_texto(ip, 64),
-                sanitizar_texto(detalhes, 400),
+                sanitizar_detalhes_auditoria(detalhes, 400),
                 self._now(),
             ),
         )
 
     def registrar_auditoria(
-        self, usuario_id: int | None, username: str, acao: str, recurso: str, ip: str = "", detalhes: str = ""
+        self,
+        usuario_id: int | None,
+        username: str,
+        acao: str,
+        recurso: str,
+        ip: str = "",
+        detalhes: str = "",
+        *,
+        resultado: str = "ok",
     ) -> None:
         with self._write_lock, self.connect() as conn:
-            self._registrar_auditoria_conn(conn, usuario_id, username, acao, recurso, ip, detalhes)
+            self._registrar_auditoria_conn(conn, usuario_id, username, acao, recurso, ip, detalhes, resultado=resultado)
 
-    def listar_auditoria(self, limite: int = 80) -> list[dict]:
+    def listar_auditoria(
+        self,
+        *,
+        limite: int = 120,
+        username: str = "",
+        acao: str = "",
+        resultado: str = "",
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if username:
+            clauses.append("LOWER(username) LIKE ?")
+            params.append(f"%{username.strip().lower()}%")
+        if acao:
+            clauses.append("LOWER(acao) LIKE ?")
+            params.append(f"%{acao.strip().lower()}%")
+        if resultado:
+            clauses.append("LOWER(resultado) = ?")
+            params.append(resultado.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limite))
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM logs_auditoria ORDER BY id DESC LIMIT ?", (limite,)
+                f"SELECT * FROM logs_auditoria {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def listar_historico_acessos(self, *, usuario_id: int | None = None, apenas_suspeitos: bool = False, limite: int = 100) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if usuario_id is not None:
+            clauses.append("usuario_id = ?")
+            params.append(int(usuario_id))
+        if apenas_suspeitos:
+            clauses.append("suspeito = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limite))
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM historico_acessos {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def registrar_evento_producao(
+        self,
+        usuario_id: int | None,
+        username: str,
+        tipo_operacao: str,
+        *,
+        categoria: str = "geral",
+        recurso_tipo: str = "",
+        recurso_id: int | None = None,
+        titulo: str = "",
+        status: str = "concluido",
+        detalhes: str = "",
+    ) -> int:
+        with self._write_lock, self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO producao_eventos (
+                    usuario_id, username, tipo_operacao, categoria, recurso_tipo,
+                    recurso_id, titulo, status, detalhes, criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    usuario_id,
+                    sanitizar_texto(username, 64),
+                    sanitizar_texto(tipo_operacao, 60),
+                    sanitizar_texto(categoria, 40),
+                    sanitizar_texto(recurso_tipo, 40),
+                    recurso_id,
+                    sanitizar_texto(titulo, 160),
+                    sanitizar_texto(status, 40),
+                    sanitizar_detalhes_auditoria(detalhes, 300),
+                    self._now(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def listar_producao(
+        self,
+        *,
+        usuario_id: int | None = None,
+        categoria: str = "",
+        tipo_operacao: str = "",
+        data_inicio: str = "",
+        data_fim: str = "",
+        limite: int = 120,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if usuario_id is not None:
+            clauses.append("usuario_id = ?")
+            params.append(int(usuario_id))
+        if categoria:
+            clauses.append("LOWER(categoria) = ?")
+            params.append(categoria.strip().lower())
+        if tipo_operacao:
+            clauses.append("LOWER(tipo_operacao) = ?")
+            params.append(tipo_operacao.strip().lower())
+        if data_inicio:
+            clauses.append("criado_em >= ?")
+            params.append(f"{data_inicio.strip()} 00:00:00")
+        if data_fim:
+            clauses.append("criado_em <= ?")
+            params.append(f"{data_fim.strip()} 23:59:59")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limite))
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM producao_eventos {where} ORDER BY id DESC LIMIT ?",
+                params,
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -993,7 +1677,10 @@ class Database:
     def marcar_notificacao_lida(self, notif_id: int | None = None, usuario_id: int | None = None) -> None:
         with self._write_lock, self.connect() as conn:
             if notif_id is not None:
-                conn.execute("UPDATE notificacoes SET lida = 1 WHERE id = ?", (notif_id,))
+                conn.execute(
+                    "UPDATE notificacoes SET lida = 1 WHERE id = ? AND (usuario_id IS NULL OR usuario_id = ?)",
+                    (int(notif_id), usuario_id),
+                )
             else:
                 conn.execute(
                     "UPDATE notificacoes SET lida = 1 WHERE usuario_id IS NULL OR usuario_id = ?",
@@ -1001,13 +1688,174 @@ class Database:
                 )
 
     # ------------------------------------------------------------------
-    # Produtos e Vendas
+    # Compartilhamento Explícito + Controle de Propriedade (Anti-IDOR)
     # ------------------------------------------------------------------
-    def salvar_produto(self, dados: dict, usuario_id: int | None = None) -> dict:
+    def compartilhar_recurso(
+        self,
+        recurso_tipo: str,
+        recurso_id: int,
+        proprietario_id: int,
+        destinatario_id: int,
+        *,
+        permissao: str = "leitura",
+        criado_por: str = "",
+    ) -> dict:
+        if recurso_tipo not in ("produto", "modelo_3d", "recon3d"):
+            raise ValueError("Tipo de recurso inválido para compartilhamento.")
+        if int(proprietario_id) == int(destinatario_id):
+            raise ValueError("Não é necessário compartilhar um recurso com o próprio proprietário.")
+        perm = "edicao" if str(permissao).lower() == "edicao" else "leitura"
+        agora = self._now()
+        with self._write_lock, self.connect() as conn:
+            dest = conn.execute("SELECT id, username FROM usuarios WHERE id = ? AND excluido_em IS NULL", (int(destinatario_id),)).fetchone()
+            if not dest:
+                raise ValueError("Usuário destinatário não encontrado.")
+            conn.execute(
+                """
+                INSERT INTO compartilhamentos (
+                    recurso_tipo, recurso_id, proprietario_id, destinatario_id, permissao, criado_por, criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(recurso_tipo, recurso_id, destinatario_id) DO UPDATE SET
+                    permissao = excluded.permissao,
+                    criado_por = excluded.criado_por,
+                    criado_em = excluded.criado_em
+                """,
+                (recurso_tipo, int(recurso_id), int(proprietario_id), int(destinatario_id), perm, sanitizar_texto(criado_por, 64), agora),
+            )
+            row = conn.execute(
+                "SELECT * FROM compartilhamentos WHERE recurso_tipo = ? AND recurso_id = ? AND destinatario_id = ?",
+                (recurso_tipo, int(recurso_id), int(destinatario_id)),
+            ).fetchone()
+        return dict(row)
+
+    def revogar_compartilhamento(self, compartilhamento_id: int, usuario: dict) -> bool:
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM compartilhamentos WHERE id = ?", (int(compartilhamento_id),)).fetchone()
+            if not row:
+                raise ValueError("Compartilhamento não encontrado.")
+            if not pode_inspecionar_todos(usuario) and int(row["proprietario_id"]) != int(usuario["id"]):
+                raise PermissionError("Sem permissão para revogar este compartilhamento.")
+            cur = conn.execute("DELETE FROM compartilhamentos WHERE id = ?", (int(compartilhamento_id),))
+            return cur.rowcount > 0
+
+    def listar_compartilhamentos(self, *, usuario_id: int | None = None, ver_todos: bool = False) -> list[dict]:
+        with self.connect() as conn:
+            if ver_todos:
+                rows = conn.execute(
+                    """
+                    SELECT c.*, u1.username AS proprietario_username, u2.username AS destinatario_username
+                    FROM compartilhamentos c
+                    JOIN usuarios u1 ON u1.id = c.proprietario_id
+                    JOIN usuarios u2 ON u2.id = c.destinatario_id
+                    ORDER BY c.id DESC LIMIT 200
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT c.*, u1.username AS proprietario_username, u2.username AS destinatario_username
+                    FROM compartilhamentos c
+                    JOIN usuarios u1 ON u1.id = c.proprietario_id
+                    JOIN usuarios u2 ON u2.id = c.destinatario_id
+                    WHERE c.proprietario_id = ? OR c.destinatario_id = ?
+                    ORDER BY c.id DESC LIMIT 200
+                    """,
+                    (int(usuario_id or 0), int(usuario_id or 0)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def usuario_pode_acessar_recurso(
+        self,
+        usuario: dict,
+        recurso_tipo: str,
+        recurso_id: int,
+        proprietario_id: int | None,
+        *,
+        exigir_escrita: bool = False,
+    ) -> bool:
+        """
+        Validação centralizada Anti-IDOR no backend:
+        - SUPERADMINISTRADOR / Admin com `producao.monitorar` pode consultar (e Superadmin pode administrar).
+        - Proprietário sempre tem acesso total ao seu próprio recurso.
+        - Outros usuários SOMENTE se existir registro explícito em `compartilhamentos`!
+        """
+        if eh_superadmin(usuario):
+            return True
+        if not exigir_escrita and pode_inspecionar_todos(usuario):
+            return True
+        if proprietario_id is not None and int(proprietario_id) == int(usuario["id"]):
+            return True
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT permissao FROM compartilhamentos
+                WHERE recurso_tipo = ? AND recurso_id = ? AND destinatario_id = ?
+                """,
+                (recurso_tipo, int(recurso_id), int(usuario["id"])),
+            ).fetchone()
+        if not row:
+            return False
+        if exigir_escrita:
+            return row["permissao"] == "edicao"
+        return True
+
+    # ------------------------------------------------------------------
+    # Cotas de Armazenamento e Tarefas por Usuário
+    # ------------------------------------------------------------------
+    def calcular_armazenamento_usuario_mb(self, usuario_id: int) -> float:
+        total_bytes = 0
+        with self.connect() as conn:
+            row_m = conn.execute(
+                "SELECT COALESCE(SUM(tamanho_bytes), 0) AS b FROM estudio_modelos WHERE usuario_id = ? AND excluido_em IS NULL",
+                (int(usuario_id),),
+            ).fetchone()
+            total_bytes += int(row_m["b"] or 0)
+            proj_ids = [
+                int(r["id"]) for r in conn.execute(
+                    "SELECT id FROM recon3d_projetos WHERE usuario_id = ? AND excluido_em IS NULL",
+                    (int(usuario_id),),
+                ).fetchall()
+            ]
+        for pid in proj_ids:
+            pasta = self.db_path.parent / "recon3d_projetos" / f"proj_{pid}"
+            if pasta.is_dir():
+                for f in pasta.rglob("*"):
+                    if f.is_file():
+                        try:
+                            total_bytes += f.stat().st_size
+                        except OSError:
+                            pass
+        return round(total_bytes / (1024.0 * 1024.0), 2)
+
+    def contar_tarefas_hoje_usuario(self, usuario_id: int) -> int:
+        hoje = datetime.now().strftime("%Y-%m-%d")
+        with self.connect() as conn:
+            c = conn.execute(
+                "SELECT COUNT(*) FROM producao_eventos WHERE usuario_id = ? AND criado_em >= ?",
+                (int(usuario_id), f"{hoje} 00:00:00"),
+            ).fetchone()[0]
+        return int(c)
+
+    # ------------------------------------------------------------------
+    # Produtos e Vendas (Estritamente Isolados por Usuário + Soft-Delete)
+    # ------------------------------------------------------------------
+    def obter_produto(self, produto_id: int) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM produtos WHERE id = ?", (int(produto_id),)).fetchone()
+        return dict(row) if row else None
+
+    def salvar_produto(self, dados: dict, usuario_id: int | None = None, *, usuario: dict | None = None) -> dict:
         agora = self._now()
         pid = dados.get("id")
         with self._write_lock, self.connect() as conn:
             if pid:
+                existente = conn.execute("SELECT * FROM produtos WHERE id = ?", (int(pid),)).fetchone()
+                if not existente:
+                    raise ValueError("Produto não encontrado.")
+                if usuario is not None and not self.usuario_pode_acessar_recurso(
+                    usuario, "produto", int(pid), existente["usuario_id"], exigir_escrita=True
+                ):
+                    raise PermissionError("Sem permissão para alterar produto de outro usuário.")
                 conn.execute(
                     """
                     UPDATE produtos SET
@@ -1091,17 +1939,56 @@ class Database:
             row = conn.execute("SELECT * FROM produtos WHERE id = ?", (target_id,)).fetchone()
         return dict(row)
 
-    def listar_produtos(self, limite: int = 200) -> list[dict]:
+    def listar_produtos(
+        self,
+        *,
+        usuario_id: int | None = None,
+        ver_todos: bool = False,
+        limite: int = 200,
+    ) -> list[dict]:
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM produtos WHERE ativo = 1 ORDER BY atualizado_em DESC, id DESC LIMIT ?",
-                (limite,),
-            ).fetchall()
+            if ver_todos:
+                rows = conn.execute(
+                    """
+                    SELECT p.*, COALESCE(u.username, '') AS proprietario_username
+                    FROM produtos p
+                    LEFT JOIN usuarios u ON u.id = p.usuario_id
+                    WHERE p.ativo = 1 AND p.excluido_em IS NULL
+                    ORDER BY p.atualizado_em DESC, p.id DESC LIMIT ?
+                    """,
+                    (limite,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT p.*, COALESCE(u.username, '') AS proprietario_username
+                    FROM produtos p
+                    LEFT JOIN usuarios u ON u.id = p.usuario_id
+                    LEFT JOIN compartilhamentos c
+                      ON c.recurso_tipo = 'produto' AND c.recurso_id = p.id AND c.destinatario_id = ?
+                    WHERE p.ativo = 1 AND p.excluido_em IS NULL
+                      AND (p.usuario_id = ? OR c.id IS NOT NULL)
+                    ORDER BY p.atualizado_em DESC, p.id DESC LIMIT ?
+                    """,
+                    (int(usuario_id or 0), int(usuario_id or 0), limite),
+                ).fetchall()
         return [dict(r) for r in rows]
 
-    def excluir_produto(self, produto_id: int) -> None:
+    def excluir_produto(self, produto_id: int, *, usuario: dict | None = None, definitivo: bool = False) -> None:
+        agora = self._now()
         with self._write_lock, self.connect() as conn:
-            conn.execute("UPDATE produtos SET ativo = 0, atualizado_em = ? WHERE id = ?", (self._now(), produto_id))
+            row = conn.execute("SELECT * FROM produtos WHERE id = ?", (int(produto_id),)).fetchone()
+            if not row:
+                raise ValueError("Produto não encontrado.")
+            if usuario is not None and not eh_superadmin(usuario) and int(row["usuario_id"] or 0) != int(usuario["id"]):
+                raise PermissionError("Você não pode excluir produtos de outro usuário.")
+            if definitivo:
+                conn.execute("DELETE FROM produtos WHERE id = ?", (int(produto_id),))
+            else:
+                conn.execute(
+                    "UPDATE produtos SET ativo = 0, excluido_em = ?, atualizado_em = ? WHERE id = ?",
+                    (agora, agora, int(produto_id)),
+                )
 
     def registrar_venda(self, dados: dict, usuario_id: int | None = None) -> dict:
         qtd = max(1, int(dados.get("quantidade", 1)))
@@ -1138,9 +2025,29 @@ class Database:
             row = conn.execute("SELECT * FROM vendas WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
-    def listar_vendas(self, limite: int = 100) -> list[dict]:
+    def listar_vendas(
+        self,
+        *,
+        usuario_id: int | None = None,
+        ver_todos: bool = False,
+        limite: int = 100,
+    ) -> list[dict]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM vendas ORDER BY data_venda DESC, id DESC LIMIT ?", (limite,)).fetchall()
+            if ver_todos:
+                rows = conn.execute(
+                    """
+                    SELECT v.*, COALESCE(u.username, '') AS proprietario_username
+                    FROM vendas v
+                    LEFT JOIN usuarios u ON u.id = v.usuario_id
+                    ORDER BY v.data_venda DESC, v.id DESC LIMIT ?
+                    """,
+                    (limite,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM vendas WHERE usuario_id = ? ORDER BY data_venda DESC, id DESC LIMIT ?",
+                    (int(usuario_id or 0), limite),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
@@ -1292,21 +2199,23 @@ class Database:
         requer_aprovacao: bool = False,
         modelo_ia: str = "",
         duracao_ms: int = 0,
+        usuario_id: int | None = None,
     ) -> int:
         status_ap = "pendente" if requer_aprovacao else "informativa"
         with self._write_lock, self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO agente_historico (
-                    tipo_tarefa, status, resumo, detalhes, recomendacao,
+                    usuario_id, tipo_tarefa, status, resumo, detalhes, recomendacao,
                     requer_aprovacao, status_aprovacao, modelo_ia, duracao_ms, criado_em
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    usuario_id,
                     tipo_tarefa,
                     status,
                     sanitizar_texto(resumo, 260),
-                    sanitizar_texto(detalhes, 2000),
+                    sanitizar_detalhes_auditoria(detalhes, 2000),
                     sanitizar_texto(recomendacao, 1000),
                     1 if requer_aprovacao else 0,
                     status_ap,
@@ -1317,9 +2226,15 @@ class Database:
             )
             return int(cur.lastrowid)
 
-    def listar_atividades_agente(self, limite: int = 60) -> list[dict]:
+    def listar_atividades_agente(self, *, usuario_id: int | None = None, ver_todos: bool = True, limite: int = 60) -> list[dict]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM agente_historico ORDER BY id DESC LIMIT ?", (limite,)).fetchall()
+            if ver_todos:
+                rows = conn.execute("SELECT * FROM agente_historico ORDER BY id DESC LIMIT ?", (limite,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM agente_historico WHERE usuario_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(usuario_id or 0), limite),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def decidir_recomendacao_agente(self, atividade_id: int, decisao: str, admin_username: str) -> dict:
@@ -1356,7 +2271,7 @@ class Database:
             conn.execute("DELETE FROM agente_chat WHERE usuario_id = ?", (usuario_id,))
 
     # ------------------------------------------------------------------
-    # Memória Persistente e Aprendizado Contínuo da IA (RAG Local SQLite)
+    # Memória Persistente e Aprendizado Contínuo da IA (RAG Isolado por Conta)
     # ------------------------------------------------------------------
     @staticmethod
     def _normalizar_tokens(texto: str) -> list[str]:
@@ -1384,13 +2299,16 @@ class Database:
         status: str = "ativo",
         confianca: float = 0.85,
         criado_por: str = "agente_ia",
+        usuario_id: int | None = None,
     ) -> dict:
         cat = sanitizar_texto(categoria or "geral", 40).lower()
         ch = sanitizar_texto(chave or "fato", 120).lower()
         txt = sanitizar_texto(conteudo, 1200)
         if not txt or len(txt) < 4:
             raise ValueError("Conteúdo do aprendizado deve ter pelo menos 4 caracteres.")
-        esc = "ADMIN_ONLY" if str(escopo).upper() == "ADMIN_ONLY" else "COMPARTILHADO"
+        esc_up = str(escopo).upper()
+        if esc_up not in ("ADMIN_ONLY", "COMPARTILHADO", "PRIVADO_USUARIO"):
+            esc_up = "COMPARTILHADO"
         st = status if status in ("ativo", "pendente_aprovacao", "arquivado") else "ativo"
         conf = max(0.1, min(1.0, float(confianca)))
         agora = self._now()
@@ -1399,10 +2317,11 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO ia_memoria (
-                    categoria, chave, conteudo, fonte, escopo, status,
+                    usuario_id, categoria, chave, conteudo, fonte, escopo, status,
                     confianca, criado_por, criado_em, atualizado_em
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(categoria, chave, escopo) DO UPDATE SET
+                    usuario_id = COALESCE(excluded.usuario_id, ia_memoria.usuario_id),
                     conteudo = excluded.conteudo,
                     fonte = excluded.fonte,
                     status = excluded.status,
@@ -1410,11 +2329,11 @@ class Database:
                     criado_por = excluded.criado_por,
                     atualizado_em = excluded.atualizado_em
                 """,
-                (cat, ch, txt, sanitizar_texto(fonte, 80), esc, st, conf, sanitizar_texto(criado_por, 60), agora, agora),
+                (usuario_id, cat, ch, txt, sanitizar_texto(fonte, 80), esc_up, st, conf, sanitizar_texto(criado_por, 60), agora, agora),
             )
             row = conn.execute(
                 "SELECT * FROM ia_memoria WHERE categoria = ? AND chave = ? AND escopo = ?",
-                (cat, ch, esc),
+                (cat, ch, esc_up),
             ).fetchone()
         return dict(row)
 
@@ -1423,12 +2342,18 @@ class Database:
         *,
         incluir_admin_only: bool = False,
         incluir_pendentes: bool = False,
+        usuario_id: int | None = None,
         categoria: str = "",
         limite: int = 80,
     ) -> list[dict]:
         wheres = []
         params: list[Any] = []
-        if not incluir_admin_only:
+        if incluir_admin_only:
+            wheres.append("escopo IN ('ADMIN_ONLY', 'COMPARTILHADO', 'PRIVADO_USUARIO')")
+        elif usuario_id is not None:
+            wheres.append("(escopo = 'COMPARTILHADO' OR (escopo = 'PRIVADO_USUARIO' AND usuario_id = ?))")
+            params.append(int(usuario_id))
+        else:
             wheres.append("escopo = 'COMPARTILHADO'")
         if incluir_pendentes:
             wheres.append("status IN ('ativo', 'pendente_aprovacao')")
@@ -1448,12 +2373,14 @@ class Database:
         consulta: str,
         *,
         incluir_admin_only: bool = False,
+        usuario_id: int | None = None,
         limite: int = 6,
     ) -> list[dict]:
-        """Recuperação local (RAG) por relevância lexical + confiança + recência + feedback."""
+        """Recuperação local (RAG) isolada por conta + relevância lexical + confiança."""
         candidatas = self.listar_memorias_ia(
             incluir_admin_only=incluir_admin_only,
             incluir_pendentes=False,
+            usuario_id=usuario_id,
             limite=250,
         )
         if not candidatas:
@@ -1463,7 +2390,6 @@ class Database:
         for idx, mem in enumerate(candidatas):
             m_tokens = set(self._normalizar_tokens(f"{mem['categoria']} {mem['chave']} {mem['conteudo']}"))
             inter = len(q_tokens & m_tokens) if q_tokens else 0
-            # Recência leve + boost por regra de negócio/correção + feedback positivo
             score = float(inter) * 3.0
             if q_tokens and m_tokens:
                 score += (inter / max(1, len(q_tokens))) * 2.5
@@ -1497,25 +2423,13 @@ class Database:
                 conn.execute("DELETE FROM ia_memoria WHERE id = ?", (mem_id,))
                 return None
             if acao == "aprovar":
-                conn.execute(
-                    "UPDATE ia_memoria SET status = 'ativo', atualizado_em = ? WHERE id = ?",
-                    (self._now(), mem_id),
-                )
+                conn.execute("UPDATE ia_memoria SET status = 'ativo', atualizado_em = ? WHERE id = ?", (self._now(), mem_id))
             elif acao == "arquivar":
-                conn.execute(
-                    "UPDATE ia_memoria SET status = 'arquivado', atualizado_em = ? WHERE id = ?",
-                    (self._now(), mem_id),
-                )
+                conn.execute("UPDATE ia_memoria SET status = 'arquivado', atualizado_em = ? WHERE id = ?", (self._now(), mem_id))
             elif acao == "restringir_admin":
-                conn.execute(
-                    "UPDATE ia_memoria SET escopo = 'ADMIN_ONLY', atualizado_em = ? WHERE id = ?",
-                    (self._now(), mem_id),
-                )
+                conn.execute("UPDATE ia_memoria SET escopo = 'ADMIN_ONLY', atualizado_em = ? WHERE id = ?", (self._now(), mem_id))
             elif acao == "compartilhar":
-                conn.execute(
-                    "UPDATE ia_memoria SET escopo = 'COMPARTILHADO', atualizado_em = ? WHERE id = ?",
-                    (self._now(), mem_id),
-                )
+                conn.execute("UPDATE ia_memoria SET escopo = 'COMPARTILHADO', atualizado_em = ? WHERE id = ?", (self._now(), mem_id))
             else:
                 raise ValueError("Ação inválida. Use: aprovar, arquivar, excluir, restringir_admin ou compartilhar.")
             upd = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
@@ -1547,27 +2461,33 @@ class Database:
 
         memoria_criada = None
         if corr:
-            is_admin = str(usuario_papel).upper() == "ADMINISTRADOR"
+            is_admin = eh_superadmin(usuario_papel)
             memoria_criada = self.salvar_memoria_ia(
                 categoria="correcao_usuario",
                 chave=f"correcao_chat_{chat_id}",
                 conteudo=corr,
                 fonte="feedback_admin" if is_admin else "feedback_usuario",
-                escopo="COMPARTILHADO",
+                escopo="COMPARTILHADO" if is_admin else "PRIVADO_USUARIO",
                 status="ativo" if is_admin else "pendente_aprovacao",
                 confianca=0.95 if is_admin else 0.75,
                 criado_por=username,
+                usuario_id=usuario_id,
             )
         return {"ok": True, "avaliacao": av, "memoria_criada": memoria_criada}
 
-    def estatisticas_memoria_ia(self, incluir_admin_only: bool = False) -> dict:
+    def estatisticas_memoria_ia(self, incluir_admin_only: bool = False, usuario_id: int | None = None) -> dict:
         with self.connect() as conn:
             if incluir_admin_only:
                 ativas = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo'").fetchone()[0])
                 pendentes = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'pendente_aprovacao'").fetchone()[0])
                 admin_only = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo' AND escopo = 'ADMIN_ONLY'").fetchone()[0])
             else:
-                ativas = int(conn.execute("SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo' AND escopo = 'COMPARTILHADO'").fetchone()[0])
+                ativas = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM ia_memoria WHERE status = 'ativo' AND (escopo = 'COMPARTILHADO' OR (escopo = 'PRIVADO_USUARIO' AND usuario_id = ?))",
+                        (int(usuario_id or 0),),
+                    ).fetchone()[0]
+                )
                 pendentes = 0
                 admin_only = 0
             positivos = int(conn.execute("SELECT COUNT(*) FROM ia_feedback WHERE avaliacao = 1").fetchone()[0])
@@ -1580,39 +2500,8 @@ class Database:
             "feedback_negativo": negativos,
         }
 
-    def reforcar_memoria_ia(self, mem_id: int, positivo: bool = True) -> dict | None:
-        """Reforça ou reduz a confiança de um conhecimento aprendido (aprendizado por reforço)."""
-        with self._write_lock, self.connect() as conn:
-            row = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
-            if not row:
-                return None
-            if positivo:
-                conn.execute(
-                    """
-                    UPDATE ia_memoria
-                    SET util_positivo = util_positivo + 1,
-                        confianca = MIN(1.0, confianca + 0.05),
-                        atualizado_em = ?
-                    WHERE id = ?
-                    """,
-                    (self._now(), mem_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE ia_memoria
-                    SET util_negativo = util_negativo + 1,
-                        confianca = MAX(0.15, confianca - 0.12),
-                        atualizado_em = ?
-                    WHERE id = ?
-                    """,
-                    (self._now(), mem_id),
-                )
-            upd = conn.execute("SELECT * FROM ia_memoria WHERE id = ?", (mem_id,)).fetchone()
-        return dict(upd) if upd else None
-
     # ------------------------------------------------------------------
-    # IAs Colaboradoras (Multi-IA: Gemini, Groq, OpenRouter, OpenAI, Ollama Rede)
+    # IAs Colaboradoras (API Keys Criptografadas em Repouso via SecretVault)
     # ------------------------------------------------------------------
     def salvar_colaborador_ia(self, dados: dict) -> dict:
         nome = sanitizar_texto(dados.get("nome", ""), 80)
@@ -1625,7 +2514,7 @@ class Database:
         prioridade = max(1, min(100, int(dados.get("prioridade", 10) or 10)))
 
         if not nome or len(nome) < 2:
-            raise ValueError("Informe um nome para a IA colaboradora (ex.: Gemini Flash ou Groq Llama).")
+            raise ValueError("Informe um nome para a IA colaboradora.")
         if provedor not in ("gemini", "openai_compat", "ollama_remoto"):
             raise ValueError("Provedor inválido. Use: gemini, openai_compat ou ollama_remoto.")
         if not base_url.startswith(("http://", "https://")):
@@ -1636,8 +2525,10 @@ class Database:
         agora = self._now()
         with self._write_lock, self.connect() as conn:
             existente = conn.execute("SELECT id, api_key FROM ia_colaboradores WHERE nome = ?", (nome,)).fetchone()
-            # Se o admin atualizar sem reenviar a chave, preserva a chave salva
-            chave_final = api_key if (api_key and not api_key.startswith("****")) else (existente["api_key"] if existente else "")
+            if api_key and not api_key.startswith("****"):
+                chave_enc = self.vault.criptografar(api_key)
+            else:
+                chave_enc = existente["api_key"] if existente else ""
             if existente:
                 conn.execute(
                     """
@@ -1646,7 +2537,7 @@ class Database:
                         especialidade = ?, ativo = ?, prioridade = ?, atualizado_em = ?
                     WHERE id = ?
                     """,
-                    (provedor, base_url, modelo, chave_final, especialidade, ativo, prioridade, agora, existente["id"]),
+                    (provedor, base_url, modelo, chave_enc, especialidade, ativo, prioridade, agora, existente["id"]),
                 )
                 cid = existente["id"]
             else:
@@ -1657,19 +2548,22 @@ class Database:
                         ativo, prioridade, criado_em, atualizado_em
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (nome, provedor, base_url, modelo, chave_final, especialidade, ativo, prioridade, agora, agora),
+                    (nome, provedor, base_url, modelo, chave_enc, especialidade, ativo, prioridade, agora, agora),
                 )
                 cid = cur.lastrowid
             row = conn.execute("SELECT * FROM ia_colaboradores WHERE id = ?", (cid,)).fetchone()
         return self._mascarar_colaborador(dict(row))
 
-    @staticmethod
-    def _mascarar_colaborador(d: dict, incluir_chave_real: bool = False) -> dict:
+    def _mascarar_colaborador(self, d: dict, incluir_chave_real: bool = False) -> dict:
         out = dict(d)
-        chave = str(out.get("api_key") or "")
-        out["tem_api_key"] = bool(chave)
-        if not incluir_chave_real:
-            out["api_key"] = f"****{chave[-4:]}" if len(chave) >= 4 else ("****" if chave else "")
+        raw_enc = str(out.get("api_key") or "")
+        chave_real = self.vault.descriptografar(raw_enc) if raw_enc else ""
+        out["tem_api_key"] = bool(chave_real)
+        out["criptografada"] = raw_enc.startswith("enc1$")
+        if incluir_chave_real:
+            out["api_key"] = chave_real
+        else:
+            out["api_key"] = f"****{chave_real[-4:]}" if len(chave_real) >= 4 else ("****" if chave_real else "")
         return out
 
     def listar_colaboradores_ia(self, *, apenas_ativos: bool = False, incluir_chave_real: bool = False) -> list[dict]:
@@ -1700,7 +2594,7 @@ class Database:
             conn.execute("DELETE FROM ia_colaboradores WHERE id = ?", (colab_id,))
 
     # ------------------------------------------------------------------
-    # Histórico de Pesquisas Profundas (Valor & Acessibilidade Multi-IA)
+    # Histórico de Pesquisas Profundas (Isolado por Usuário)
     # ------------------------------------------------------------------
     def salvar_pesquisa_profunda(self, dados: dict) -> dict:
         agora = self._now()
@@ -1792,7 +2686,7 @@ class Database:
             )
 
     # ------------------------------------------------------------------
-    # Projetos de Reconstrução 3D por Imagens / Vídeos (Estúdio 3D)
+    # Projetos de Reconstrução 3D por Imagens / Vídeos (Isolados + Soft-Delete)
     # ------------------------------------------------------------------
     def pasta_recon3d_projeto(self, projeto_id: int) -> Path:
         pasta = self.db_path.parent / "recon3d_projetos" / f"proj_{int(projeto_id)}"
@@ -1857,23 +2751,48 @@ class Database:
         self.pasta_recon3d_projeto(int(row["id"]))
         return self._deserializar_recon3d(dict(row))
 
-    def obter_recon3d_projeto(self, projeto_id: int) -> dict:
+    def obter_recon3d_projeto(self, projeto_id: int, *, incluir_excluido: bool = False) -> dict:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (int(projeto_id),)).fetchone()
+            if incluir_excluido:
+                row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (int(projeto_id),)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM recon3d_projetos WHERE id = ? AND excluido_em IS NULL",
+                    (int(projeto_id),),
+                ).fetchone()
         if not row:
             raise ValueError("Projeto de reconstrução 3D não encontrado.")
         return self._deserializar_recon3d(dict(row))
 
-    def listar_recon3d_projetos(self, *, apenas_usuario_id: int | None = None, limite: int = 50) -> list[dict]:
+    def listar_recon3d_projetos(
+        self,
+        *,
+        apenas_usuario_id: int | None = None,
+        incluir_compartilhados: bool = True,
+        limite: int = 50,
+    ) -> list[dict]:
         with self.connect() as conn:
             if apenas_usuario_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM recon3d_projetos WHERE usuario_id = ? ORDER BY id DESC LIMIT ?",
-                    (apenas_usuario_id, limite),
-                ).fetchall()
+                if incluir_compartilhados:
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT p.*
+                        FROM recon3d_projetos p
+                        LEFT JOIN compartilhamentos c
+                          ON c.recurso_tipo = 'recon3d' AND c.recurso_id = p.id AND c.destinatario_id = ?
+                        WHERE p.excluido_em IS NULL AND (p.usuario_id = ? OR c.id IS NOT NULL)
+                        ORDER BY p.id DESC LIMIT ?
+                        """,
+                        (int(apenas_usuario_id), int(apenas_usuario_id), limite),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM recon3d_projetos WHERE excluido_em IS NULL AND usuario_id = ? ORDER BY id DESC LIMIT ?",
+                        (int(apenas_usuario_id), limite),
+                    ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM recon3d_projetos ORDER BY id DESC LIMIT ?",
+                    "SELECT * FROM recon3d_projetos WHERE excluido_em IS NULL ORDER BY id DESC LIMIT ?",
                     (limite,),
                 ).fetchall()
         return [self._deserializar_recon3d(dict(r)) for r in rows]
@@ -1905,21 +2824,59 @@ class Database:
                 raise ValueError("Projeto de reconstrução 3D não encontrado.")
         return self._deserializar_recon3d(dict(row))
 
-    def salvar_relatorio(self, tipo: str, titulo: str, resumo: str, conteudo_md: str, gerado_por: str, modelo_ia: str = "") -> dict:
+    def excluir_recon3d_projeto(self, projeto_id: int, *, usuario: dict, definitivo: bool = False) -> None:
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM recon3d_projetos WHERE id = ?", (int(projeto_id),)).fetchone()
+            if not row:
+                raise ValueError("Projeto de reconstrução 3D não encontrado.")
+            if not eh_superadmin(usuario) and int(row["usuario_id"]) != int(usuario["id"]):
+                raise PermissionError("Você não pode excluir projetos de outro usuário.")
+            if definitivo:
+                conn.execute("DELETE FROM recon3d_projetos WHERE id = ?", (int(projeto_id),))
+            else:
+                conn.execute(
+                    "UPDATE recon3d_projetos SET excluido_em = ?, atualizado_em = ? WHERE id = ?",
+                    (self._now(), self._now(), int(projeto_id)),
+                )
+        if definitivo:
+            pasta = self.db_path.parent / "recon3d_projetos" / f"proj_{int(projeto_id)}"
+            if pasta.is_dir():
+                shutil.rmtree(pasta, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Relatórios & Automações
+    # ------------------------------------------------------------------
+    def salvar_relatorio(
+        self,
+        tipo: str,
+        titulo: str,
+        resumo: str,
+        conteudo_md: str,
+        gerado_por: str,
+        modelo_ia: str = "",
+        *,
+        usuario_id: int | None = None,
+    ) -> dict:
         with self._write_lock, self.connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO relatorios (tipo, titulo, resumo, conteudo_md, gerado_por, modelo_ia, criado_em)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO relatorios (usuario_id, tipo, titulo, resumo, conteudo_md, gerado_por, modelo_ia, criado_em)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (tipo, titulo, resumo, conteudo_md, gerado_por, modelo_ia, self._now()),
+                (usuario_id, tipo, titulo, resumo, conteudo_md, gerado_por, modelo_ia, self._now()),
             )
             row = conn.execute("SELECT * FROM relatorios WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
-    def listar_relatorios(self, limite: int = 30) -> list[dict]:
+    def listar_relatorios(self, *, usuario_id: int | None = None, ver_todos: bool = False, limite: int = 30) -> list[dict]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM relatorios ORDER BY id DESC LIMIT ?", (limite,)).fetchall()
+            if ver_todos:
+                rows = conn.execute("SELECT * FROM relatorios ORDER BY id DESC LIMIT ?", (limite,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM relatorios WHERE usuario_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(usuario_id or 0), limite),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def listar_automacoes(self) -> list[dict]:
@@ -1962,27 +2919,95 @@ class Database:
                 (agora, prox, status, sanitizar_texto(resumo, 260), chave_tarefa),
             )
 
-    def resumo_dashboard(self, usuario_id: int) -> dict:
+    # ------------------------------------------------------------------
+    # Dashboard Isolado por Conta (Global apenas para Superadmin autorizado)
+    # ------------------------------------------------------------------
+    def resumo_dashboard(self, usuario_id: int, *, ver_todos: bool = False) -> dict:
         with self.connect() as conn:
-            vendas_agg = conn.execute(
-                """
-                SELECT COALESCE(SUM(receita_total), 0) AS faturamento,
-                       COALESCE(SUM(lucro_total), 0) AS lucro,
-                       COALESCE(SUM(custo_unitario * quantidade), 0) AS custo,
-                       COUNT(*) AS total_vendas,
-                       COALESCE(SUM(quantidade), 0) AS total_unidades
-                FROM vendas
-                """
-            ).fetchone()
-            top_produtos = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, nome, canal, preco_venda, custo_total, lucro_liquido, margem_pct, rentabilidade_hora FROM produtos WHERE ativo = 1 ORDER BY lucro_liquido DESC LIMIT 6"
-                ).fetchall()
-            ]
+            if ver_todos:
+                vendas_agg = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(receita_total), 0) AS faturamento,
+                           COALESCE(SUM(lucro_total), 0) AS lucro,
+                           COALESCE(SUM(custo_unitario * quantidade), 0) AS custo,
+                           COUNT(*) AS total_vendas,
+                           COALESCE(SUM(quantidade), 0) AS total_unidades
+                    FROM vendas
+                    """
+                ).fetchone()
+                top_produtos = [
+                    dict(r) for r in conn.execute(
+                        "SELECT id, nome, canal, preco_venda, custo_total, lucro_liquido, margem_pct, rentabilidade_hora FROM produtos WHERE ativo = 1 AND excluido_em IS NULL ORDER BY lucro_liquido DESC LIMIT 6"
+                    ).fetchall()
+                ]
+                total_produtos = int(conn.execute("SELECT COUNT(*) FROM produtos WHERE ativo = 1 AND excluido_em IS NULL").fetchone()[0])
+                atividades = [
+                    dict(r) for r in conn.execute(
+                        "SELECT id, tipo_tarefa, status, resumo, status_aprovacao, criado_em FROM agente_historico ORDER BY id DESC LIMIT 6"
+                    ).fetchall()
+                ]
+                pendentes_aprovacao = int(
+                    conn.execute("SELECT COUNT(*) FROM agente_historico WHERE status_aprovacao = 'pendente'").fetchone()[0]
+                )
+                vendas_por_dia = [
+                    dict(r) for r in conn.execute(
+                        """
+                        SELECT substr(data_venda, 1, 10) AS dia,
+                               ROUND(SUM(receita_total), 2) AS receita,
+                               ROUND(SUM(lucro_total), 2) AS lucro
+                        FROM vendas
+                        GROUP BY substr(data_venda, 1, 10)
+                        ORDER BY dia DESC LIMIT 10
+                        """
+                    ).fetchall()
+                ]
+            else:
+                vendas_agg = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(receita_total), 0) AS faturamento,
+                           COALESCE(SUM(lucro_total), 0) AS lucro,
+                           COALESCE(SUM(custo_unitario * quantidade), 0) AS custo,
+                           COUNT(*) AS total_vendas,
+                           COALESCE(SUM(quantidade), 0) AS total_unidades
+                    FROM vendas WHERE usuario_id = ?
+                    """,
+                    (int(usuario_id),),
+                ).fetchone()
+                top_produtos = [
+                    dict(r) for r in conn.execute(
+                        "SELECT id, nome, canal, preco_venda, custo_total, lucro_liquido, margem_pct, rentabilidade_hora FROM produtos WHERE ativo = 1 AND excluido_em IS NULL AND usuario_id = ? ORDER BY lucro_liquido DESC LIMIT 6",
+                        (int(usuario_id),),
+                    ).fetchall()
+                ]
+                total_produtos = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM produtos WHERE ativo = 1 AND excluido_em IS NULL AND usuario_id = ?",
+                        (int(usuario_id),),
+                    ).fetchone()[0]
+                )
+                atividades = [
+                    dict(r) for r in conn.execute(
+                        "SELECT id, tipo_tarefa, status, resumo, status_aprovacao, criado_em FROM agente_historico WHERE usuario_id = ? ORDER BY id DESC LIMIT 6",
+                        (int(usuario_id),),
+                    ).fetchall()
+                ]
+                pendentes_aprovacao = 0
+                vendas_por_dia = [
+                    dict(r) for r in conn.execute(
+                        """
+                        SELECT substr(data_venda, 1, 10) AS dia,
+                               ROUND(SUM(receita_total), 2) AS receita,
+                               ROUND(SUM(lucro_total), 2) AS lucro
+                        FROM vendas WHERE usuario_id = ?
+                        GROUP BY substr(data_venda, 1, 10)
+                        ORDER BY dia DESC LIMIT 10
+                        """,
+                        (int(usuario_id),),
+                    ).fetchall()
+                ]
+
             top_filamentos = [
-                dict(r)
-                for r in conn.execute(
+                dict(r) for r in conn.execute(
                     """
                     SELECT id, tipo_material, nome_produto, marca, peso_g, preco_anunciado, preco_por_kg, fornecedor, link_compra, economia_estimada, consultado_em
                     FROM filamentos_pesquisas
@@ -1992,50 +3017,25 @@ class Database:
                 ).fetchall()
             ]
             oportunidades = [
-                dict(r)
-                for r in conn.execute(
+                dict(r) for r in conn.execute(
                     "SELECT id, nome, categoria, preco_sugerido, lucro_estimado, margem_estimada, classificacao, tipo_evidencia, criado_em FROM radar_oportunidades ORDER BY id DESC LIMIT 6"
-                ).fetchall()
-            ]
-            atividades = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, tipo_tarefa, status, resumo, status_aprovacao, criado_em FROM agente_historico ORDER BY id DESC LIMIT 6"
                 ).fetchall()
             ]
             nao_lidas = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM notificacoes WHERE lida = 0 AND (usuario_id IS NULL OR usuario_id = ?)",
-                    (usuario_id,),
+                    (int(usuario_id),),
                 ).fetchone()[0]
             )
             notifs_importantes = [
-                dict(r)
-                for r in conn.execute(
+                dict(r) for r in conn.execute(
                     """
                     SELECT id, categoria, prioridade, titulo, descricao, link_detalhe, lida, criado_em
                     FROM notificacoes
                     WHERE (usuario_id IS NULL OR usuario_id = ?)
                     ORDER BY lida ASC, id DESC LIMIT 6
                     """,
-                    (usuario_id,),
-                ).fetchall()
-            ]
-            total_produtos = int(conn.execute("SELECT COUNT(*) FROM produtos WHERE ativo = 1").fetchone()[0])
-            pendentes_aprovacao = int(
-                conn.execute("SELECT COUNT(*) FROM agente_historico WHERE status_aprovacao = 'pendente'").fetchone()[0]
-            )
-            vendas_por_dia = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT substr(data_venda, 1, 10) AS dia,
-                           ROUND(SUM(receita_total), 2) AS receita,
-                           ROUND(SUM(lucro_total), 2) AS lucro
-                    FROM vendas
-                    GROUP BY substr(data_venda, 1, 10)
-                    ORDER BY dia DESC LIMIT 10
-                    """
+                    (int(usuario_id),),
                 ).fetchall()
             ]
 
@@ -2045,6 +3045,7 @@ class Database:
         margem_media = round((luc / fat * 100.0) if fat > 0 else 0.0, 1)
 
         return {
+            "escopo_global": ver_todos,
             "kpis": {
                 "faturamento": round(fat, 2),
                 "lucro_liquido": round(luc, 2),
@@ -2065,7 +3066,144 @@ class Database:
         }
 
     # ------------------------------------------------------------------
-    # Backup Online Consistente e Restauração
+    # Central de Administração & Visão Individual de Cada Usuário
+    # ------------------------------------------------------------------
+    def resumo_central_admin(self) -> dict[str, Any]:
+        agora = self._now()
+        with self.connect() as conn:
+            total_u = int(conn.execute("SELECT COUNT(*) FROM usuarios WHERE excluido_em IS NULL").fetchone()[0])
+            ativos_u = int(conn.execute("SELECT COUNT(*) FROM usuarios WHERE excluido_em IS NULL AND ativo = 1 AND status_conta = 'ativo'").fetchone()[0])
+            bloq_u = int(conn.execute("SELECT COUNT(*) FROM usuarios WHERE excluido_em IS NULL AND (ativo = 0 OR status_conta IN ('bloqueado', 'suspenso'))").fetchone()[0])
+            sessoes_ativas = int(conn.execute("SELECT COUNT(*) FROM sessoes WHERE expira_em > ?", (agora,)).fetchone()[0])
+            usuarios_conectados = int(conn.execute("SELECT COUNT(DISTINCT usuario_id) FROM sessoes WHERE expira_em > ?", (agora,)).fetchone()[0])
+            recon_andamento = int(conn.execute("SELECT COUNT(*) FROM recon3d_projetos WHERE excluido_em IS NULL AND status IN ('processando', 'aguardando_aprovacao')").fetchone()[0])
+            recon_total = int(conn.execute("SELECT COUNT(*) FROM recon3d_projetos WHERE excluido_em IS NULL").fetchone()[0])
+            recon_3mf = int(conn.execute("SELECT COUNT(*) FROM recon3d_projetos WHERE excluido_em IS NULL AND arquivo_3mf != ''").fetchone()[0])
+            modelos_total = int(conn.execute("SELECT COUNT(*) FROM estudio_modelos WHERE excluido_em IS NULL").fetchone()[0])
+            conversoes = int(conn.execute("SELECT COUNT(*) FROM producao_eventos WHERE tipo_operacao = 'conversao_3d'").fetchone()[0])
+            impressoes_prep = int(conn.execute("SELECT COUNT(*) FROM producao_eventos WHERE tipo_operacao IN ('abrir_fatiador', 'recon3d_aprovar_3mf')").fetchone()[0])
+            atividades_ia = int(conn.execute("SELECT COUNT(*) FROM agente_historico").fetchone()[0])
+            alertas_seg = int(conn.execute("SELECT COUNT(*) FROM logs_auditoria WHERE resultado = 'negado' OR acao IN ('acesso_negado', 'login_falhou', 'login_bloqueado', 'tentativa_idor')").fetchone()[0])
+            ultimos_acessos = [
+                dict(r) for r in conn.execute("SELECT * FROM historico_acessos ORDER BY id DESC LIMIT 15").fetchall()
+            ]
+            atividades_recentes = [
+                dict(r) for r in conn.execute("SELECT * FROM producao_eventos ORDER BY id DESC LIMIT 20").fetchall()
+            ]
+            alertas_recentes = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM logs_auditoria WHERE resultado = 'negado' OR acao IN ('acesso_negado', 'login_falhou', 'login_bloqueado', 'tentativa_idor') ORDER BY id DESC LIMIT 15"
+                ).fetchall()
+            ]
+
+        # Disco usado pela pasta de dados
+        disk_total = 0
+        for p in self.db_path.parent.rglob("*"):
+            if p.is_file():
+                try:
+                    disk_total += p.stat().st_size
+                except OSError:
+                    pass
+
+        return {
+            "indicadores": {
+                "total_usuarios": total_u,
+                "usuarios_ativos": ativos_u,
+                "usuarios_bloqueados": bloq_u,
+                "sessoes_ativas": sessoes_ativas,
+                "usuarios_conectados": usuarios_conectados,
+                "projetos_em_andamento": recon_andamento,
+                "projetos_recon3d_total": recon_total,
+                "arquivos_3mf_gerados": recon_3mf,
+                "pecas_modeladas": modelos_total + recon_total,
+                "conversoes_realizadas": conversoes,
+                "impressoes_preparadas": impressoes_prep,
+                "atividades_ia": atividades_ia,
+                "alertas_seguranca": alertas_seg,
+                "armazenamento_total_mb": round(disk_total / (1024.0 * 1024.0), 2),
+                "cpu_cores": os.cpu_count() or 1,
+            },
+            "ultimos_acessos": ultimos_acessos,
+            "atividades_recentes": atividades_recentes,
+            "alertas_seguranca_lista": alertas_recentes,
+            "sessoes": self.listar_sessoes_ativas(),
+        }
+
+    def detalhes_usuario_admin(self, usuario_id: int) -> dict[str, Any]:
+        u = self.obter_usuario_por_id(usuario_id)
+        if not u:
+            raise ValueError("Usuário não encontrado.")
+        return {
+            "usuario": u,
+            "armazenamento_usado_mb": self.calcular_armazenamento_usuario_mb(usuario_id),
+            "tarefas_hoje": self.contar_tarefas_hoje_usuario(usuario_id),
+            "sessoes_ativas": self.listar_sessoes_ativas(usuario_id=usuario_id),
+            "ultimos_acessos": self.listar_historico_acessos(usuario_id=usuario_id, limite=15),
+            "produtos": self.listar_produtos(usuario_id=usuario_id, ver_todos=False, limite=30),
+            "vendas": self.listar_vendas(usuario_id=usuario_id, ver_todos=False, limite=30),
+            "modelos_3d": self.listar_modelos_estudio(usuario_id=usuario_id, ver_todos=False, limite=30),
+            "projetos_recon3d": self.listar_recon3d_projetos(apenas_usuario_id=usuario_id, incluir_compartilhados=False, limite=30),
+            "producao": self.listar_producao(usuario_id=usuario_id, limite=30),
+        }
+
+    # ------------------------------------------------------------------
+    # Lixeira (Exclusão Reversível) e Restauração
+    # ------------------------------------------------------------------
+    def listar_lixeira(self, usuario: dict) -> dict[str, list[dict]]:
+        ver_todos = eh_superadmin(usuario)
+        uid = int(usuario["id"])
+        with self.connect() as conn:
+            if ver_todos:
+                prods = [dict(r) for r in conn.execute("SELECT id, usuario_id, nome, categoria, excluido_em FROM produtos WHERE excluido_em IS NOT NULL ORDER BY excluido_em DESC LIMIT 50").fetchall()]
+                mods = [dict(r) for r in conn.execute("SELECT id, usuario_id, nome, categoria, arquivo_nome, excluido_em FROM estudio_modelos WHERE excluido_em IS NOT NULL ORDER BY excluido_em DESC LIMIT 50").fetchall()]
+                recons = [dict(r) for r in conn.execute("SELECT id, usuario_id, username, nome, status, excluido_em FROM recon3d_projetos WHERE excluido_em IS NOT NULL ORDER BY excluido_em DESC LIMIT 50").fetchall()]
+            else:
+                prods = [dict(r) for r in conn.execute("SELECT id, usuario_id, nome, categoria, excluido_em FROM produtos WHERE excluido_em IS NOT NULL AND usuario_id = ? ORDER BY excluido_em DESC LIMIT 50", (uid,)).fetchall()]
+                mods = [dict(r) for r in conn.execute("SELECT id, usuario_id, nome, categoria, arquivo_nome, excluido_em FROM estudio_modelos WHERE excluido_em IS NOT NULL AND usuario_id = ? ORDER BY excluido_em DESC LIMIT 50", (uid,)).fetchall()]
+                recons = [dict(r) for r in conn.execute("SELECT id, usuario_id, username, nome, status, excluido_em FROM recon3d_projetos WHERE excluido_em IS NOT NULL AND usuario_id = ? ORDER BY excluido_em DESC LIMIT 50", (uid,)).fetchall()]
+        return {"produtos": prods, "modelos_3d": mods, "recon3d": recons}
+
+    def restaurar_da_lixeira(self, recurso_tipo: str, recurso_id: int, usuario: dict) -> bool:
+        mapa = {
+            "produto": ("produtos", "UPDATE produtos SET ativo = 1, excluido_em = NULL WHERE id = ?"),
+            "modelo_3d": ("estudio_modelos", "UPDATE estudio_modelos SET excluido_em = NULL WHERE id = ?"),
+            "recon3d": ("recon3d_projetos", "UPDATE recon3d_projetos SET excluido_em = NULL WHERE id = ?"),
+        }
+        if recurso_tipo not in mapa:
+            raise ValueError("Tipo de recurso inválido.")
+        tabela, sql_upd = mapa[recurso_tipo]
+        with self._write_lock, self.connect() as conn:
+            row = conn.execute(f"SELECT usuario_id FROM {tabela} WHERE id = ?", (int(recurso_id),)).fetchone()
+            if not row:
+                raise ValueError("Item não encontrado na lixeira.")
+            if not eh_superadmin(usuario) and int(row["usuario_id"] or 0) != int(usuario["id"]):
+                raise PermissionError("Sem permissão para restaurar item de outro usuário.")
+            conn.execute(sql_upd, (int(recurso_id),))
+        return True
+
+    # ------------------------------------------------------------------
+    # Exportação de Dados LGPD (Direito de Acesso / Portabilidade)
+    # ------------------------------------------------------------------
+    def exportar_dados_lgpd_usuario(self, usuario_id: int) -> dict[str, Any]:
+        u = self.obter_usuario_por_id(usuario_id)
+        if not u:
+            raise ValueError("Usuário não encontrado.")
+        return {
+            "gerado_em": self._now(),
+            "base_legal": "Lei Geral de Proteção de Dados (Lei nº 13.709/2018 — LGPD)",
+            "titular": u,
+            "produtos": self.listar_produtos(usuario_id=usuario_id, ver_todos=False, limite=500),
+            "vendas": self.listar_vendas(usuario_id=usuario_id, ver_todos=False, limite=500),
+            "modelos_3d": self.listar_modelos_estudio(usuario_id=usuario_id, ver_todos=False, limite=500),
+            "projetos_recon3d": self.listar_recon3d_projetos(apenas_usuario_id=usuario_id, incluir_compartilhados=False, limite=500),
+            "historico_chat_ia": self.listar_chat(usuario_id=usuario_id, limite=200),
+            "historico_acessos": self.listar_historico_acessos(usuario_id=usuario_id, limite=100),
+            "historico_producao": self.listar_producao(usuario_id=usuario_id, limite=200),
+            "compartilhamentos": self.listar_compartilhamentos(usuario_id=usuario_id, ver_todos=False),
+        }
+
+    # ------------------------------------------------------------------
+    # Backup Online Consistente (SQLite + Pacote Completo ZIP) e Restauração
     # ------------------------------------------------------------------
     def criar_backup(self, motivo: str = "manual") -> dict:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2082,7 +3220,6 @@ class Database:
             finally:
                 src.close()
 
-            # Retenção de backups antigos
             retencao = int(self.get_config("backups_retencao", 14) or 14)
             arquivos = sorted(self.backup_dir.glob("plataforma_3d_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
             for antigo in arquivos[retencao:]:
@@ -2098,25 +3235,67 @@ class Database:
             "criado_em": self._now(),
         }
 
+    def criar_backup_completo_zip(self, motivo: str = "completo") -> dict:
+        """Cria pacote ZIP completo: snapshot SQLite + modelos_3d + projetos recon3d (fotos/vídeos/3MF)."""
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = "".join(c for c in motivo if c.isalnum() or c in ("-", "_"))[:24] or "completo"
+        zip_path = self.backup_dir / f"plataforma_3d_completo_{ts}_{tag}.zip"
+        with self._write_lock:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                snap = Path(tmpdir) / "plataforma_3d.db"
+                src = self.connect()
+                try:
+                    dst = sqlite3.connect(str(snap))
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+
+                arquivos_incluidos = 1
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.write(snap, "plataforma_3d.db")
+                    for sub in ("modelos_3d", "recon3d_projetos"):
+                        pasta = self.db_path.parent / sub
+                        if pasta.is_dir():
+                            for item in pasta.rglob("*"):
+                                if item.is_file():
+                                    zf.write(item, str(item.relative_to(self.db_path.parent)))
+                                    arquivos_incluidos += 1
+        return {
+            "arquivo": zip_path.name,
+            "caminho": str(zip_path),
+            "tamanho_bytes": zip_path.stat().st_size,
+            "arquivos_incluidos": arquivos_incluidos,
+            "criado_em": self._now(),
+        }
+
     def listar_backups(self) -> list[dict]:
         itens = []
-        for p in sorted(self.backup_dir.glob("plataforma_3d_*.db"), key=lambda x: x.stat().st_mtime, reverse=True):
+        padroes = list(self.backup_dir.glob("plataforma_3d_*.db")) + list(self.backup_dir.glob("plataforma_3d_completo_*.zip"))
+        for p in sorted(padroes, key=lambda x: x.stat().st_mtime, reverse=True):
             st = p.stat()
             itens.append({
                 "arquivo": p.name,
+                "tipo": "completo_zip" if p.suffix == ".zip" else "banco_sqlite",
                 "tamanho_bytes": st.st_size,
                 "criado_em": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             })
         return itens
 
-    def restaurar_backup(self, nome_arquivo: str) -> dict:
+    def obter_arquivo_backup(self, nome_arquivo: str) -> Path:
         if "/" in nome_arquivo or "\\" in nome_arquivo or ".." in nome_arquivo:
             raise ValueError("Nome de arquivo de backup inválido.")
         origem = (self.backup_dir / nome_arquivo).resolve()
-        if origem.parent != self.backup_dir.resolve() or not origem.exists():
+        if origem.parent != self.backup_dir.resolve() or not origem.is_file():
             raise ValueError("Backup não encontrado.")
+        return origem
 
-        # Cria backup de segurança antes de restaurar
+    def restaurar_backup(self, nome_arquivo: str) -> dict:
+        origem = self.obter_arquivo_backup(nome_arquivo)
+        if origem.suffix != ".db":
+            raise ValueError("Para restaurar automaticamente pelo painel, selecione um backup .db (ou extraia o pacote .zip na pasta de dados).")
         seguranca = self.criar_backup("pre_restore")
         with self._write_lock:
             src = sqlite3.connect(str(origem))
@@ -2131,7 +3310,7 @@ class Database:
         return {"restaurado": origem.name, "backup_seguranca": seguranca["arquivo"]}
 
     # ------------------------------------------------------------------
-    # Biblioteca de Modelos do Estúdio 3D (metadados SQLite + arquivos locais)
+    # Biblioteca de Modelos do Estúdio 3D (Isolada por Usuário + Soft-Delete)
     # ------------------------------------------------------------------
     def pasta_modelos_3d(self) -> Path:
         pasta = self.db_path.parent / "modelos_3d"
@@ -2151,7 +3330,7 @@ class Database:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in nome.lower())[:40] or "modelo"
         ext = "obj" if formato.lower() == "obj" else "stl"
-        arquivo_nome = f"{ts}_{slug}.{ext}"
+        arquivo_nome = f"u{usuario_id or 0}_{ts}_{slug}.{ext}"
         destino = self.pasta_modelos_3d() / arquivo_nome
         destino.write_bytes(conteudo_bytes)
 
@@ -2187,30 +3366,72 @@ class Database:
             row = conn.execute("SELECT * FROM estudio_modelos WHERE id = ?", (cur.lastrowid,)).fetchone()
         return dict(row)
 
-    def listar_modelos_estudio(self, limite: int = 100) -> list[dict]:
+    def listar_modelos_estudio(
+        self,
+        *,
+        usuario_id: int | None = None,
+        ver_todos: bool = False,
+        limite: int = 100,
+    ) -> list[dict]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM estudio_modelos ORDER BY id DESC LIMIT ?", (limite,)).fetchall()
+            if ver_todos:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, COALESCE(u.username, '') AS proprietario_username
+                    FROM estudio_modelos m
+                    LEFT JOIN usuarios u ON u.id = m.usuario_id
+                    WHERE m.excluido_em IS NULL
+                    ORDER BY m.id DESC LIMIT ?
+                    """,
+                    (limite,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT m.*, COALESCE(u.username, '') AS proprietario_username
+                    FROM estudio_modelos m
+                    LEFT JOIN usuarios u ON u.id = m.usuario_id
+                    LEFT JOIN compartilhamentos c
+                      ON c.recurso_tipo = 'modelo_3d' AND c.recurso_id = m.id AND c.destinatario_id = ?
+                    WHERE m.excluido_em IS NULL AND (m.usuario_id = ? OR c.id IS NOT NULL)
+                    ORDER BY m.id DESC LIMIT ?
+                    """,
+                    (int(usuario_id or 0), int(usuario_id or 0), limite),
+                ).fetchall()
         return [dict(r) for r in rows]
 
-    def obter_modelo_estudio(self, modelo_id: int) -> tuple[dict, bytes]:
+    def obter_modelo_estudio(self, modelo_id: int, *, usuario: dict | None = None) -> tuple[dict, bytes]:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM estudio_modelos WHERE id = ?", (modelo_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM estudio_modelos WHERE id = ? AND excluido_em IS NULL",
+                (int(modelo_id),),
+            ).fetchone()
         if not row:
             raise ValueError("Modelo 3D não encontrado na biblioteca.")
+        if usuario is not None and not self.usuario_pode_acessar_recurso(
+            usuario, "modelo_3d", int(modelo_id), row["usuario_id"], exigir_escrita=False
+        ):
+            raise PermissionError("Sem permissão para acessar este modelo 3D.")
         arq = (self.pasta_modelos_3d() / row["arquivo_nome"]).resolve()
         if arq.parent != self.pasta_modelos_3d().resolve() or not arq.exists():
             raise ValueError("Arquivo físico do modelo não encontrado no servidor.")
         return dict(row), arq.read_bytes()
 
-    def excluir_modelo_estudio(self, modelo_id: int) -> None:
+    def excluir_modelo_estudio(self, modelo_id: int, *, usuario: dict | None = None, definitivo: bool = False) -> None:
         with self._write_lock, self.connect() as conn:
-            row = conn.execute("SELECT arquivo_nome FROM estudio_modelos WHERE id = ?", (modelo_id,)).fetchone()
+            row = conn.execute("SELECT * FROM estudio_modelos WHERE id = ?", (int(modelo_id),)).fetchone()
             if not row:
                 raise ValueError("Modelo 3D não encontrado.")
-            conn.execute("DELETE FROM estudio_modelos WHERE id = ?", (modelo_id,))
-        arq = (self.pasta_modelos_3d() / row["arquivo_nome"]).resolve()
-        if arq.parent == self.pasta_modelos_3d().resolve() and arq.exists():
-            try:
-                arq.unlink()
-            except OSError:
-                pass
+            if usuario is not None and not eh_superadmin(usuario) and int(row["usuario_id"] or 0) != int(usuario["id"]):
+                raise PermissionError("Você não pode excluir modelos 3D de outro usuário.")
+            if definitivo:
+                conn.execute("DELETE FROM estudio_modelos WHERE id = ?", (int(modelo_id),))
+            else:
+                conn.execute("UPDATE estudio_modelos SET excluido_em = ? WHERE id = ?", (self._now(), int(modelo_id)))
+        if definitivo:
+            arq = (self.pasta_modelos_3d() / row["arquivo_nome"]).resolve()
+            if arq.parent == self.pasta_modelos_3d().resolve() and arq.exists():
+                try:
+                    arq.unlink()
+                except OSError:
+                    pass

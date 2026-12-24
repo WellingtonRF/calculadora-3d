@@ -23,6 +23,9 @@ const TITLES = {
   notificacoes: "Central de Notificações",
   automacoes: "Automações, Servidor & Backups",
   usuarios: "Usuários & Controle de Permissões",
+  admin_central: "Central de Administração & Produção",
+  auditoria: "Central de Auditoria e Segurança",
+  privacidade: "Privacidade, 2FA, Compartilhamento & LGPD",
 };
 
 let APP = {
@@ -390,6 +393,8 @@ document.getElementById("setupForm").addEventListener("submit", async (e) => {
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const err = document.getElementById("authErr");
+  const wrap2fa = document.getElementById("login2faWrap");
+  const inp2fa = document.getElementById("login2faCode");
   err.classList.add("hidden");
   try {
     const resLogin = await api("/api/auth/login", {
@@ -397,12 +402,22 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
       body: {
         login: document.getElementById("loginId").value,
         senha: document.getElementById("loginSenha").value,
+        totp_codigo: inp2fa ? inp2fa.value.trim() : "",
       },
     });
+    if (resLogin.requer_2fa) {
+      if (wrap2fa) wrap2fa.classList.remove("hidden");
+      if (inp2fa) inp2fa.focus();
+      err.textContent = resLogin.mensagem || "Informe o código 2FA de 6 dígitos.";
+      err.classList.remove("hidden");
+      return;
+    }
     if (window.P3D_SYNC && resLogin.session_token) {
       P3D_SYNC.setSessionAuth(resLogin.session_token, resLogin.csrf_token, null);
     }
     document.getElementById("loginSenha").value = "";
+    if (inp2fa) inp2fa.value = "";
+    if (wrap2fa) wrap2fa.classList.add("hidden");
     const me = await api("/api/auth/me");
     await iniciarSessaoUI(me);
     toast(`Bem-vindo(a), ${me.usuario.nome_completo}!`);
@@ -436,7 +451,10 @@ async function carregarView(viewName) {
   else if (viewName === "agente") await carregarCentralAgente();
   else if (viewName === "notificacoes") await carregarNotificacoes();
   else if (viewName === "automacoes") await carregarAutomacoesEServidor();
-  else if (viewName === "usuarios") await carregarUsuarios();
+  else if (viewName === "usuarios") await (window.P3D_SEC ? window.P3D_SEC.carregarUsuarios() : carregarUsuarios());
+  else if (viewName === "admin_central" && window.P3D_SEC) await window.P3D_SEC.carregarCentralAdmin();
+  else if (viewName === "auditoria" && window.P3D_SEC) await window.P3D_SEC.carregarAuditoriaSeguranca();
+  else if (viewName === "privacidade" && window.P3D_SEC) await window.P3D_SEC.carregarPrivacidadeLGPD();
 }
 
 document.querySelectorAll(".nav-item").forEach(btn => {
@@ -1401,7 +1419,10 @@ async function carregarAutomacoesEServidor() {
         <td><code>${esc(b.arquivo)}</code></td>
         <td class="num">${(b.tamanho_bytes / 1024).toFixed(1)} KB</td>
         <td class="muted">${esc(b.criado_em)}</td>
-        <td><button class="btn sm" data-restore="${esc(b.arquivo)}">Restaurar</button></td>
+        <td style="display:flex; gap:5px; flex-wrap:wrap;">
+          <a class="btn sm" href="/api/backups/download/${encodeURIComponent(b.arquivo)}">Baixar</a>
+          ${b.tipo !== "completo_zip" ? `<button class="btn sm" data-restore="${esc(b.arquivo)}">Restaurar</button>` : `<span class="pill blue">ZIP Completo</span>`}
+        </td>
       </tr>`).join("")
     : `<tr><td colspan="4" class="muted">Nenhum backup criado ainda.</td></tr>`;
 

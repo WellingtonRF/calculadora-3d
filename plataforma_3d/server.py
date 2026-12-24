@@ -49,7 +49,17 @@ from .recon3d_engine import (
 )
 from .research_engine import CATEGORIAS_RADAR, MATERIAIS_PADRAO, executar_garimpo_filamentos, executar_radar_produtos
 from .scheduler import AutomationManager
-from .security import RateLimiter, algoritmo_hash_ativo, tem_permissao
+from .security import (
+    MODULOS_CONFIGURAVEIS,
+    PERMS_ADMIN_DELEGAVEIS,
+    RateLimiter,
+    algoritmo_hash_ativo,
+    eh_superadmin,
+    obter_limites_usuario,
+    obter_permissoes_usuario,
+    pode_inspecionar_todos,
+    tem_permissao_usuario,
+)
 from .studio_engine import (
     DENSIDADE_MATERIAL,
     PERFIS_MESA,
@@ -230,14 +240,34 @@ def criar_handler(ctx: PlataformaContext):
                 if not hdr or hdr != sess["csrf_token"]:
                     self._send_json({"erro": "Token CSRF inválido ou ausente."}, status=403)
                     return None
-            if permissao and not tem_permissao(sess["usuario"]["papel"], permissao):
+            if permissao and not tem_permissao_usuario(sess["usuario"], permissao):
                 ctx.db.registrar_auditoria(
                     sess["usuario"]["id"], sess["usuario"]["username"], "acesso_negado",
-                    permissao, self._client_ip(), f"Rota {self.path}",
+                    permissao, self._client_ip(), f"Rota {self.path}", resultado="negado",
                 )
                 self._send_json({"erro": "Sem permissão para esta ação."}, status=403)
                 return None
             return sess
+
+        def _verificar_cotas_usuario(self, usuario: dict, bytes_adicionais: int = 0, contar_tarefa: bool = False) -> None:
+            if eh_superadmin(usuario):
+                return
+            lims = obter_limites_usuario(usuario)
+            if bytes_adicionais > 0:
+                usado_mb = ctx.db.calcular_armazenamento_usuario_mb(usuario["id"])
+                novo_mb = usado_mb + (bytes_adicionais / (1024.0 * 1024.0))
+                if novo_mb > float(lims["max_armazenamento_mb"]):
+                    raise ValueError(
+                        f"Limite de armazenamento atingido ({usado_mb:.1f} MB / {lims['max_armazenamento_mb']} MB). "
+                        "Solicite aumento de cota ao SUPERADMINISTRADOR ou limpe arquivos antigos."
+                    )
+            if contar_tarefa:
+                hoje = ctx.db.contar_tarefas_hoje_usuario(usuario["id"])
+                if hoje >= int(lims["max_tarefas_dia"]):
+                    raise ValueError(
+                        f"Limite diário de tarefas atingido ({hoje}/{lims['max_tarefas_dia']}). "
+                        "Solicite aumento de cota ao SUPERADMINISTRADOR."
+                    )
 
         def _cookie_header(self, token: str, limpar: bool = False) -> list[tuple[str, str]]:
             if limpar:
@@ -280,13 +310,19 @@ def criar_handler(ctx: PlataformaContext):
                     if not sess:
                         self._send_json({"autenticado": False, "precisa_setup": ctx.db.contar_usuarios() == 0})
                         return
-                    from .security import PERMISSOES_POR_PAPEL
+                    u = sess["usuario"]
                     self._send_json({
                         "autenticado": True,
-                        "usuario": sess["usuario"],
+                        "usuario": u,
                         "csrf_token": sess["csrf_token"],
-                        "permissoes": sorted(PERMISSOES_POR_PAPEL.get(sess["usuario"]["papel"], set())),
-                        "perfil_ia": obter_perfil_ia(sess["usuario"]["papel"]),
+                        "permissoes": sorted(obter_permissoes_usuario(u)),
+                        "modulos_disponiveis": MODULOS_CONFIGURAVEIS,
+                        "perms_admin_delegaveis": sorted(PERMS_ADMIN_DELEGAVEIS),
+                        "perfil_ia": obter_perfil_ia(u["papel"]),
+                        "aviso_transparencia": (
+                            "Ambiente privado e isolado por conta. Conforme a política da plataforma e a LGPD, "
+                            "atividades de produção e registros de acesso podem ser acompanhados pelo SUPERADMINISTRADOR."
+                        ),
                     })
                     return
 
@@ -294,7 +330,9 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("dashboard.ver")
                     if not sess:
                         return
-                    resumo = ctx.db.resumo_dashboard(sess["usuario"]["id"])
+                    u = sess["usuario"]
+                    ver_todos = pode_inspecionar_todos(u) and (qs.get("escopo") or ["auto"])[0] != "proprio"
+                    resumo = ctx.db.resumo_dashboard(u["id"], ver_todos=ver_todos)
                     resumo["indicadores"] = ctx.scheduler.indicadores_cache
                     resumo["ollama"] = ctx.ollama.verificar_status()
                     self._send_json(resumo)
@@ -316,18 +354,41 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("produtos.ver")
                     if not sess:
                         return
-                    self._send_json({"produtos": ctx.db.listar_produtos()})
+                    u = sess["usuario"]
+                    ver_todos = pode_inspecionar_todos(u) and (qs.get("escopo") or [""])[0] == "todos"
+                    self._send_json({"produtos": ctx.db.listar_produtos(usuario_id=u["id"], ver_todos=ver_todos)})
                     return
 
-                # ---- Estúdio 3D (GET) ----
+                if path.startswith("/api/produtos/"):
+                    sess = self._exigir_auth("produtos.ver")
+                    if not sess:
+                        return
+                    pid = int(path.rsplit("/", 1)[-1])
+                    prod = ctx.db.obter_produto(pid)
+                    if not prod or prod.get("excluido_em") or not prod.get("ativo"):
+                        self._send_json({"erro": "Produto não encontrado."}, status=404)
+                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "produto", pid, prod.get("usuario_id")):
+                        ctx.db.registrar_auditoria(
+                            sess["usuario"]["id"], sess["usuario"]["username"], "tentativa_idor",
+                            f"produto:{pid}", ip, "Tentativa de acessar produto de outro usuário", resultado="negado",
+                        )
+                        self._send_json({"erro": "Sem permissão para visualizar produto de outro usuário."}, status=403)
+                        return
+                    self._send_json({"produto": prod})
+                    return
+
+                # ---- Estúdio 3D (GET — Isolado por Usuário) ----
                 if path == "/api/estudio/meta":
                     sess = self._exigir_auth("estudio.ver")
                     if not sess:
                         return
+                    u = sess["usuario"]
+                    ver_todos = pode_inspecionar_todos(u) and (qs.get("escopo") or [""])[0] == "todos"
                     self._send_json({
                         "mesas": PERFIS_MESA,
                         "materiais": DENSIDADE_MATERIAL,
-                        "modelos": ctx.db.listar_modelos_estudio(),
+                        "modelos": ctx.db.listar_modelos_estudio(usuario_id=u["id"], ver_todos=ver_todos) if tem_permissao_usuario(u, "biblioteca.usar") else [],
                         "fatiadores": detectar_fatiadores_instalados(),
                         "ollama": ctx.ollama.verificar_status(),
                     })
@@ -341,11 +402,11 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path.startswith("/api/estudio/modelos/") and path.endswith("/download"):
-                    sess = self._exigir_auth("estudio.ver")
+                    sess = self._exigir_auth("biblioteca.usar")
                     if not sess:
                         return
                     mid = int(path.split("/")[-2])
-                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid)
+                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid, usuario=sess["usuario"])
                     fmt = (qs.get("formato") or ["stl_bin"])[0].lower()
                     tris, _ = parse_malha(meta["arquivo_nome"], raw_bytes)
                     if fmt == "3mf":
@@ -360,6 +421,10 @@ def criar_handler(ctx: PlataformaContext):
                     else:
                         out_bytes = exportar_stl_binario(tris, meta["nome"])
                         ext = "stl"
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "download_modelo_3d",
+                        f"modelo_3d:{mid}", ip, f"{meta['nome']} ({fmt})", resultado="ok",
+                    )
                     slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in meta["nome"])[:40] or "modelo"
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/octet-stream")
@@ -370,14 +435,16 @@ def criar_handler(ctx: PlataformaContext):
                     self.wfile.write(out_bytes)
                     return
 
-                # ---- IA Modelagem 3D por Imagens (GET) ----
+                # ---- IA Modelagem 3D por Imagens (GET — Isolado por Usuário) ----
                 if path == "/api/estudio/recon/projetos":
                     sess = self._exigir_auth("estudio.ver")
                     if not sess:
                         return
-                    is_adm = sess["usuario"]["papel"] == "ADMINISTRADOR"
+                    u = sess["usuario"]
+                    ver_todos = pode_inspecionar_todos(u) and (qs.get("escopo") or [""])[0] == "todos"
                     projs = ctx.db.listar_recon3d_projetos(
-                        apenas_usuario_id=None if is_adm else sess["usuario"]["id"],
+                        apenas_usuario_id=None if ver_todos else u["id"],
+                        incluir_compartilhados=not ver_todos,
                         limite=50,
                     )
                     self._send_json({"projetos": projs})
@@ -391,8 +458,12 @@ def criar_handler(ctx: PlataformaContext):
                     pid = int(partes[5])
                     nome_arq = urllib.parse.unquote(partes[7])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão para acessar este projeto."}, status=403)
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"]):
+                        ctx.db.registrar_auditoria(
+                            sess["usuario"]["id"], sess["usuario"]["username"], "tentativa_idor",
+                            f"recon3d:{pid}/arquivo", ip, f"Tentativa de baixar arquivo de outro usuário: {nome_arq}", resultado="negado",
+                        )
+                        self._send_json({"erro": "Sem permissão para acessar arquivos deste projeto."}, status=403)
                         return
                     if "/" in nome_arq or "\\" in nome_arq or ".." in nome_arq:
                         self._send_json({"erro": "Nome de arquivo inválido."}, status=400)
@@ -418,7 +489,11 @@ def criar_handler(ctx: PlataformaContext):
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"]):
+                        ctx.db.registrar_auditoria(
+                            sess["usuario"]["id"], sess["usuario"]["username"], "tentativa_idor",
+                            f"recon3d:{pid}/3mf", ip, "Tentativa de baixar 3MF de outro usuário", resultado="negado",
+                        )
                         self._send_json({"erro": "Sem permissão para baixar este projeto."}, status=403)
                         return
                     if not proj.get("aprovado_em") or not proj.get("arquivo_3mf"):
@@ -430,6 +505,10 @@ def criar_handler(ctx: PlataformaContext):
                         self._send_json({"erro": "Arquivo 3MF não encontrado no servidor."}, status=404)
                         return
                     raw = alvo.read_bytes()
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "download_3mf",
+                        f"recon3d:{pid}", ip, proj["arquivo_3mf"], resultado="ok",
+                    )
                     slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in proj["nome"])[:40] or f"modelo_{pid}"
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "model/3mf")
@@ -446,7 +525,11 @@ def criar_handler(ctx: PlataformaContext):
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"]):
+                        ctx.db.registrar_auditoria(
+                            sess["usuario"]["id"], sess["usuario"]["username"], "tentativa_idor",
+                            f"recon3d:{pid}", ip, "Tentativa de abrir projeto 3D de outro usuário", resultado="negado",
+                        )
                         self._send_json({"erro": "Sem permissão para visualizar este projeto."}, status=403)
                         return
                     stl_b64 = ""
@@ -458,11 +541,11 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path.startswith("/api/estudio/modelos/"):
-                    sess = self._exigir_auth("estudio.ver")
+                    sess = self._exigir_auth("biblioteca.usar")
                     if not sess:
                         return
                     mid = int(path.rsplit("/", 1)[-1])
-                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid)
+                    meta, raw_bytes = ctx.db.obter_modelo_estudio(mid, usuario=sess["usuario"])
                     tris, _ = parse_malha(meta["arquivo_nome"], raw_bytes)
                     imp = (qs.get("impressora") or [meta["impressora"]])[0]
                     mat = (qs.get("material") or [meta["material"]])[0]
@@ -478,7 +561,9 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("vendas.ver")
                     if not sess:
                         return
-                    self._send_json({"vendas": ctx.db.listar_vendas()})
+                    u = sess["usuario"]
+                    ver_todos = pode_inspecionar_todos(u) and (qs.get("escopo") or [""])[0] == "todos"
+                    self._send_json({"vendas": ctx.db.listar_vendas(usuario_id=u["id"], ver_todos=ver_todos)})
                     return
 
                 if path == "/api/filamentos":
@@ -507,21 +592,22 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.ver")
                     if not sess:
                         return
-                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    u = sess["usuario"]
+                    perfil_ia = obter_perfil_ia(u["papel"])
                     is_adm = perfil_ia["is_admin"]
                     self._send_json({
                         "ollama": ctx.ollama.verificar_status(),
                         "config": ctx.ollama.get_config(),
                         "perfil_ia": perfil_ia,
-                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm),
-                        "memorias": ctx.db.listar_memorias_ia(incluir_admin_only=is_adm, incluir_pendentes=is_adm, limite=80),
+                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm, usuario_id=u["id"]),
+                        "memorias": ctx.db.listar_memorias_ia(incluir_admin_only=is_adm, incluir_pendentes=is_adm, usuario_id=u["id"], limite=80),
                         "colaboradores": ctx.db.listar_colaboradores_ia(incluir_chave_real=False) if is_adm else [],
                         "pesquisas_profundas": ctx.db.listar_pesquisas_profundas(
-                            apenas_usuario_id=None if is_adm else sess["usuario"]["id"],
+                            apenas_usuario_id=None if is_adm else u["id"],
                             limite=15,
                         ),
-                        "historico": ctx.db.listar_atividades_agente(limite=50),
-                        "relatorios": ctx.db.listar_relatorios(limite=20) if is_adm else [],
+                        "historico": ctx.db.listar_atividades_agente(usuario_id=u["id"], ver_todos=is_adm, limite=50),
+                        "relatorios": ctx.db.listar_relatorios(usuario_id=u["id"], ver_todos=is_adm, limite=20),
                     })
                     return
 
@@ -536,15 +622,17 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.chat")
                     if not sess:
                         return
-                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    u = sess["usuario"]
+                    perfil_ia = obter_perfil_ia(u["papel"])
                     is_adm = perfil_ia["is_admin"]
                     cat = (qs.get("categoria") or [""])[0]
                     self._send_json({
                         "perfil_ia": perfil_ia,
-                        "stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm),
+                        "stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=is_adm, usuario_id=u["id"]),
                         "memorias": ctx.db.listar_memorias_ia(
                             incluir_admin_only=is_adm,
                             incluir_pendentes=is_adm,
+                            usuario_id=u["id"],
                             categoria=cat,
                             limite=100,
                         ),
@@ -555,12 +643,13 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("agente.chat")
                     if not sess:
                         return
-                    perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
+                    u = sess["usuario"]
+                    perfil_ia = obter_perfil_ia(u["papel"])
                     self._send_json({
-                        "mensagens": ctx.db.listar_chat(sess["usuario"]["id"]),
+                        "mensagens": ctx.db.listar_chat(u["id"]),
                         "perfil_ia": perfil_ia,
                         "ollama": ctx.ollama.verificar_status(),
-                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=perfil_ia["is_admin"]),
+                        "memoria_stats": ctx.db.estatisticas_memoria_ia(incluir_admin_only=perfil_ia["is_admin"], usuario_id=u["id"]),
                     })
                     return
 
@@ -568,7 +657,8 @@ def criar_handler(ctx: PlataformaContext):
                     sess = self._exigir_auth("relatorios.ver")
                     if not sess:
                         return
-                    self._send_json({"relatorios": ctx.db.listar_relatorios()})
+                    u = sess["usuario"]
+                    self._send_json({"relatorios": ctx.db.listar_relatorios(usuario_id=u["id"], ver_todos=pode_inspecionar_todos(u))})
                     return
 
                 if path == "/api/notificacoes":
@@ -599,18 +689,170 @@ def criar_handler(ctx: PlataformaContext):
                     self._send_json({"backups": ctx.db.listar_backups()})
                     return
 
+                if path.startswith("/api/backups/download/"):
+                    sess = self._exigir_auth("backup.gerenciar")
+                    if not sess:
+                        return
+                    nome_bkp = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                    arq = ctx.db.obter_arquivo_backup(nome_bkp)
+                    raw = arq.read_bytes()
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "download_backup",
+                        "backup", ip, arq.name, resultado="ok",
+                    )
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="{arq.name}"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self._add_security_headers()
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
                 if path == "/api/usuarios":
                     sess = self._exigir_auth("usuarios.gerenciar")
                     if not sess:
                         return
-                    self._send_json({"usuarios": ctx.db.listar_usuarios()})
+                    incluir_exc = (qs.get("incluir_excluidos") or ["0"])[0] == "1"
+                    self._send_json({
+                        "usuarios": ctx.db.listar_usuarios(incluir_excluidos=incluir_exc),
+                        "modulos_disponiveis": MODULOS_CONFIGURAVEIS,
+                        "perms_admin_delegaveis": sorted(PERMS_ADMIN_DELEGAVEIS),
+                    })
+                    return
+
+                # ---- Central de Administração & Monitoramento da Produção (SUPERADMIN / Admin Autorizado) ----
+                if path == "/api/admin/central":
+                    sess = self._exigir_auth("admin.central")
+                    if not sess:
+                        return
+                    res = ctx.db.resumo_central_admin()
+                    res["usuarios"] = ctx.db.listar_usuarios(incluir_excluidos=False)
+                    res["ollama"] = ctx.ollama.verificar_status()
+                    res["hash_algoritmo"] = algoritmo_hash_ativo()
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/admin/usuarios/") and path.endswith("/detalhes"):
+                    sess = self._exigir_auth("producao.monitorar")
+                    if not sess:
+                        return
+                    uid = int(path.split("/")[4])
+                    det = ctx.db.detalhes_usuario_admin(uid)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "inspecionar_usuario",
+                        f"usuario:{uid}", ip, f"Consulta administrativa da produção de @{det['usuario']['username']}", resultado="ok",
+                    )
+                    self._send_json(det)
+                    return
+
+                if path == "/api/admin/producao":
+                    sess = self._exigir_auth("producao.monitorar")
+                    if not sess:
+                        return
+                    uid_s = (qs.get("usuario_id") or [""])[0].strip()
+                    uid_f = int(uid_s) if uid_s.isdigit() else None
+                    self._send_json({
+                        "eventos": ctx.db.listar_producao(
+                            usuario_id=uid_f,
+                            categoria=(qs.get("categoria") or [""])[0],
+                            tipo_operacao=(qs.get("tipo_operacao") or [""])[0],
+                            data_inicio=(qs.get("data_inicio") or [""])[0],
+                            data_fim=(qs.get("data_fim") or [""])[0],
+                            limite=150,
+                        ),
+                        "usuarios": [{"id": u["id"], "username": u["username"], "nome_completo": u["nome_completo"]} for u in ctx.db.listar_usuarios()],
+                    })
+                    return
+
+                if path == "/api/admin/sessoes":
+                    sess = self._exigir_auth("usuarios.gerenciar")
+                    if not sess:
+                        return
+                    self._send_json({"sessoes": ctx.db.listar_sessoes_ativas()})
                     return
 
                 if path == "/api/auditoria":
                     sess = self._exigir_auth("auditoria.ver")
                     if not sess:
                         return
-                    self._send_json({"logs": ctx.db.listar_auditoria(limite=100)})
+                    self._send_json({
+                        "logs": ctx.db.listar_auditoria(
+                            limite=150,
+                            username=(qs.get("username") or [""])[0],
+                            acao=(qs.get("acao") or [""])[0],
+                            resultado=(qs.get("resultado") or [""])[0],
+                        )
+                    })
+                    return
+
+                if path == "/api/seguranca/acessos":
+                    sess = self._exigir_auth("auditoria.ver")
+                    if not sess:
+                        return
+                    uid_s = (qs.get("usuario_id") or [""])[0].strip()
+                    self._send_json({
+                        "acessos": ctx.db.listar_historico_acessos(
+                            usuario_id=int(uid_s) if uid_s.isdigit() else None,
+                            apenas_suspeitos=(qs.get("suspeitos") or ["0"])[0] == "1",
+                            limite=120,
+                        )
+                    })
+                    return
+
+                # ---- Compartilhamento Explícito & Lixeira Reversível ----
+                if path == "/api/compartilhamentos":
+                    sess = self._exigir_auth("dashboard.ver")
+                    if not sess:
+                        return
+                    u = sess["usuario"]
+                    ver_t = eh_superadmin(u) and (qs.get("escopo") or [""])[0] == "todos"
+                    self._send_json({
+                        "compartilhamentos": ctx.db.listar_compartilhamentos(usuario_id=u["id"], ver_todos=ver_t),
+                    })
+                    return
+
+                if path == "/api/lixeira":
+                    sess = self._exigir_auth("dashboard.ver")
+                    if not sess:
+                        return
+                    self._send_json(ctx.db.listar_lixeira(sess["usuario"]))
+                    return
+
+                # ---- Conformidade LGPD ----
+                if path == "/api/lgpd/politica":
+                    sess = self._exigir_auth("dashboard.ver")
+                    if not sess:
+                        return
+                    self._send_json({
+                        "lei": "Lei Geral de Proteção de Dados Pessoais (Lei nº 13.709/2018)",
+                        "finalidade": "Gestão operacional de impressão 3D, modelagem, custeio e segurança multiusuário em servidor local privado.",
+                        "dados_coletados": ["Nome completo", "Nome de usuário", "E-mail", "Projetos/modelos 3D criados", "Logs de autenticação e auditoria"],
+                        "transparencia_monitoramento": (
+                            "O SUPERADMINISTRADOR (proprietário do servidor) pode acompanhar atividades de produção, "
+                            "auditoria e projetos conforme as regras internas da plataforma. Senhas nunca são visíveis "
+                            "(protegidas por Argon2id) e nenhum dado pessoal é enviado para treinamento externo de IA."
+                        ),
+                        "retencao_logs_dias": int(ctx.db.get_config("lgpd_retencao_logs_dias", 365) or 365),
+                        "direitos_titular": [
+                            "Exportar todos os seus dados pessoais e projetos em formato JSON",
+                            "Solicitar correção ou exclusão de conta ao SUPERADMINISTRADOR",
+                            "Ativar autenticação de dois fatores (2FA TOTP) e encerrar sessões",
+                        ],
+                        "aceito_em": sess["usuario"].get("lgpd_aceite_em") or "",
+                    })
+                    return
+
+                if path == "/api/lgpd/meus-dados":
+                    sess = self._exigir_auth("dashboard.ver")
+                    if not sess:
+                        return
+                    export = ctx.db.exportar_dados_lgpd_usuario(sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "lgpd_exportar_dados",
+                        "lgpd", ip, "Titular exportou cópia dos próprios dados", resultado="ok",
+                    )
+                    self._send_json(export)
                     return
 
                 if path == "/api/config":
@@ -637,12 +879,23 @@ def criar_handler(ctx: PlataformaContext):
                         "modelos_dir": str(ctx.db.pasta_modelos_3d()),
                         "banco_tamanho_kb": round(db_size / 1024.0, 1),
                         "hash_algoritmo": algoritmo_hash_ativo(),
+                        "criptografia_segredos": "Encrypt-then-MAC (HMAC-SHA256, chave local fora do repositório)",
                         "ollama": ctx.ollama.verificar_status(),
                         "backups_qtd": len(ctx.db.listar_backups()),
                     })
                     return
 
                 self._send_json({"erro": "Rota não encontrada."}, status=404)
+            except PermissionError as exc:
+                sess_tmp = self._sessao_atual()
+                if sess_tmp:
+                    ctx.db.registrar_auditoria(
+                        sess_tmp["usuario"]["id"], sess_tmp["usuario"]["username"], "tentativa_idor",
+                        path, ip, str(exc), resultado="negado",
+                    )
+                self._send_json({"erro": str(exc)}, status=403)
+            except ValueError as exc:
+                self._send_json({"erro": str(exc)}, status=404 if "não encontrado" in str(exc).lower() else 400)
             except Exception as exc:
                 self._send_json({"erro": str(exc)}, status=500)
 
@@ -671,19 +924,19 @@ def criar_handler(ctx: PlataformaContext):
                 )
                 body = self._read_json(max_bytes=max_b) if method in ("POST", "PUT") else {}
 
-                # ---- Setup inicial do primeiro ADMINISTRADOR (apenas quando 0 usuários) ----
+                # ---- Setup inicial do primeiro SUPERADMINISTRADOR (apenas quando 0 usuários) ----
                 if path == "/api/auth/setup-admin" and method == "POST":
                     if ctx.db.contar_usuarios() > 0:
-                        self._send_json({"erro": "O administrador inicial já foi configurado."}, status=403)
+                        self._send_json({"erro": "O SUPERADMINISTRADOR inicial já foi configurado."}, status=403)
                         return
                     user = ctx.db.criar_usuario(
                         body.get("username", ""),
                         body.get("email", ""),
                         body.get("nome_completo", ""),
                         body.get("senha", ""),
-                        papel="ADMINISTRADOR",
+                        papel="SUPERADMINISTRADOR",
                     )
-                    ctx.db.registrar_auditoria(user["id"], user["username"], "setup_admin", "usuarios", ip, "Primeiro administrador criado")
+                    ctx.db.registrar_auditoria(user["id"], user["username"], "setup_superadmin", "usuarios", ip, "Proprietário SUPERADMINISTRADOR criado", resultado="ok")
                     auth = ctx.db.autenticar(user["username"], body.get("senha", ""), ip=ip, user_agent=self.headers.get("User-Agent", ""))
                     self._send_json(
                         {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"], "session_token": auth["token"]},
@@ -691,7 +944,7 @@ def criar_handler(ctx: PlataformaContext):
                     )
                     return
 
-                # ---- Login ----
+                # ---- Login (com suporte a 2FA TOTP RFC 6238) ----
                 if path == "/api/auth/login" and method == "POST":
                     if not ctx.rate_login.permitir(f"login:{ip}"):
                         self._send_json({"erro": "Muitas tentativas de login deste IP. Aguarde 1 minuto."}, status=429)
@@ -701,11 +954,43 @@ def criar_handler(ctx: PlataformaContext):
                         body.get("senha", ""),
                         ip=ip,
                         user_agent=self.headers.get("User-Agent", ""),
+                        totp_codigo=str(body.get("totp_codigo", "") or ""),
                     )
+                    if auth.get("requer_2fa"):
+                        self._send_json({"ok": False, "requer_2fa": True, "mensagem": auth["mensagem"]}, status=200)
+                        return
                     self._send_json(
                         {"ok": True, "usuario": auth["usuario"], "csrf_token": auth["csrf_token"], "session_token": auth["token"]},
                         extra_headers=self._cookie_header(auth["token"]),
                     )
+                    return
+
+                # ---- Autenticação de Dois Fatores (2FA TOTP) ----
+                if path == "/api/auth/2fa/iniciar" and method == "POST":
+                    sess = self._exigir_auth(verificar_csrf=True)
+                    if not sess:
+                        return
+                    setup = ctx.db.iniciar_configuracao_2fa(sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "2fa_iniciar", "auth", ip, "Configuração 2FA TOTP iniciada", resultado="ok")
+                    self._send_json({"ok": True, **setup})
+                    return
+
+                if path == "/api/auth/2fa/confirmar" and method == "POST":
+                    sess = self._exigir_auth(verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.db.confirmar_ativacao_2fa(sess["usuario"]["id"], str(body.get("codigo", "")))
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "2fa_ativado", "auth", ip, "Autenticação 2FA ativada com sucesso", resultado="ok")
+                    self._send_json(res)
+                    return
+
+                if path == "/api/auth/2fa/desativar" and method == "POST":
+                    sess = self._exigir_auth(verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = ctx.db.desativar_2fa(sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "2fa_desativado", "auth", ip, "Autenticação 2FA desativada", resultado="ok")
+                    self._send_json(res)
                     return
 
                 # ---- Sincronização em Lote do Cache Offline (Idempotente) ----
@@ -743,21 +1028,21 @@ def criar_handler(ctx: PlataformaContext):
                         try:
                             recurso_id = None
                             if tipo == "criar_produto":
-                                if not tem_permissao(papel, "produtos.editar"):
+                                if not tem_permissao_usuario(u, "produtos.editar"):
                                     raise PermissionError("Sem permissão para cadastrar produtos.")
-                                prod = ctx.db.salvar_produto(payload_op, usuario_id=u["id"])
+                                prod = ctx.db.salvar_produto(payload_op, usuario_id=u["id"], usuario=u)
                                 recurso_id = prod["id"]
                             elif tipo == "registrar_venda":
-                                if not tem_permissao(papel, "vendas.registrar"):
+                                if not tem_permissao_usuario(u, "vendas.registrar"):
                                     raise PermissionError("Sem permissão para registrar vendas.")
                                 venda = ctx.db.registrar_venda(payload_op, usuario_id=u["id"])
                                 recurso_id = venda["id"]
                             elif tipo == "ensinar_ia":
-                                if not tem_permissao(papel, "agente.chat"):
+                                if not tem_permissao_usuario(u, "agente.chat"):
                                     raise PermissionError("Sem permissão para ensinar a IA.")
                                 is_adm = perfil_ia["is_admin"]
                                 esc_req = str(payload_op.get("escopo", "COMPARTILHADO")).upper()
-                                esc = "ADMIN_ONLY" if (is_adm and esc_req == "ADMIN_ONLY") else "COMPARTILHADO"
+                                esc = "ADMIN_ONLY" if (is_adm and esc_req == "ADMIN_ONLY") else ("COMPARTILHADO" if is_adm else "PRIVADO_USUARIO")
                                 mem = ctx.db.salvar_memoria_ia(
                                     categoria=str(payload_op.get("categoria", "regra_negocio")),
                                     chave=str(payload_op.get("chave") or f"sync_{tx_id[:16]}"),
@@ -767,10 +1052,11 @@ def criar_handler(ctx: PlataformaContext):
                                     status="ativo" if is_adm else "pendente_aprovacao",
                                     confianca=0.95 if is_adm else 0.78,
                                     criado_por=u["username"],
+                                    usuario_id=u["id"],
                                 )
                                 recurso_id = mem["id"]
                             elif tipo == "marcar_notif_lida":
-                                if not tem_permissao(papel, "notificacoes.ver"):
+                                if not tem_permissao_usuario(u, "notificacoes.ver"):
                                     raise PermissionError("Sem permissão para notificações.")
                                 nid = payload_op.get("id")
                                 ctx.db.marcar_notificacao_lida(int(nid) if nid is not None else None, u["id"])
@@ -927,9 +1213,10 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path == "/api/estudio/converter" and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("conversao.usar", verificar_csrf=True)
                     if not sess:
                         return
+                    self._verificar_cotas_usuario(sess["usuario"], contar_tarefa=True)
                     b64 = str(body.get("stl_base64") or "")
                     if not b64:
                         raise ValueError("Nenhum modelo carregado para converter.")
@@ -948,6 +1235,10 @@ def criar_handler(ctx: PlataformaContext):
                     else:
                         out_bytes = exportar_stl_binario(tris, nome)
                         ext = "stl"
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "conversao_3d",
+                        categoria="estudio_3d", titulo=f"{nome} -> .{ext}", detalhes=f"{len(out_bytes)} bytes",
+                    )
                     slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in nome)[:40] or "modelo_3d"
                     self._send_json({
                         "ok": True,
@@ -968,6 +1259,7 @@ def criar_handler(ctx: PlataformaContext):
                     nome = str(body.get("nome") or "Modelo 3D").strip()
                     categoria = str(body.get("categoria") or "Personalizado").strip()
                     raw = base64.b64decode(b64)
+                    self._verificar_cotas_usuario(sess["usuario"], bytes_adicionais=len(raw), contar_tarefa=True)
                     tris, _ = parse_malha("modelo.stl", raw)
                     analise = analisar_malha(
                         tris,
@@ -986,11 +1278,15 @@ def criar_handler(ctx: PlataformaContext):
                         conteudo_bytes=exportar_stl_binario(tris, nome),
                         analise=analise,
                     )
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "salvar_modelo_3d",
+                        categoria="estudio_3d", recurso_tipo="modelo_3d", recurso_id=salvo["id"], titulo=salvo["nome"],
+                    )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "salvar_modelo_estudio", "estudio_3d", ip, f"ID {salvo['id']} - {salvo['nome']}",
+                        "salvar_modelo_estudio", "estudio_3d", ip, f"ID {salvo['id']} - {salvo['nome']}", resultado="ok",
                     )
-                    self._send_json({"ok": True, "modelo": salvo, "modelos": ctx.db.listar_modelos_estudio()})
+                    self._send_json({"ok": True, "modelo": salvo, "modelos": ctx.db.listar_modelos_estudio(usuario_id=sess["usuario"]["id"], ver_todos=False)})
                     return
 
                 if path.startswith("/api/estudio/modelos/") and method == "DELETE":
@@ -998,12 +1294,12 @@ def criar_handler(ctx: PlataformaContext):
                     if not sess:
                         return
                     mid = int(path.rsplit("/", 1)[-1])
-                    ctx.db.excluir_modelo_estudio(mid)
+                    ctx.db.excluir_modelo_estudio(mid, usuario=sess["usuario"], definitivo=False)
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "excluir_modelo_estudio", "estudio_3d", ip, f"ID {mid}",
+                        "excluir_modelo_estudio", f"modelo_3d:{mid}", ip, f"Enviado para lixeira (ID {mid})", resultado="ok",
                     )
-                    self._send_json({"ok": True, "modelos": ctx.db.listar_modelos_estudio()})
+                    self._send_json({"ok": True, "modelos": ctx.db.listar_modelos_estudio(usuario_id=sess["usuario"]["id"], ver_todos=False)})
                     return
 
                 if path == "/api/estudio/abrir-fatiador" and method == "POST":
@@ -1016,9 +1312,13 @@ def criar_handler(ctx: PlataformaContext):
                     fid = str(body.get("fatiador_id") or "")
                     nome = str(body.get("nome") or "peca_3d")
                     res = abrir_stl_no_fatiador(fid, base64.b64decode(b64), nome, ctx.db.pasta_modelos_3d() / "export_fatiador")
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "abrir_fatiador",
+                        categoria="impressao", titulo=nome, detalhes=res["fatiador"],
+                    )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "abrir_fatiador", "estudio_3d", ip, f"{res['fatiador']} -> {nome}",
+                        "abrir_fatiador", "estudio_3d", ip, f"{res['fatiador']} -> {nome}", resultado="ok",
                     )
                     self._send_json({"ok": True, **res})
                     return
@@ -1036,11 +1336,12 @@ def criar_handler(ctx: PlataformaContext):
                     self._send_json({"ok": True, "backup": bkp, "atualizacao": info})
                     return
 
-                # ---- IA Modelagem 3D por Imagens (POST) ----
+                # ---- IA Modelagem 3D por Imagens (POST / DELETE — Isolado por Usuário) ----
                 if path == "/api/estudio/recon/projetos" and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
+                    self._verificar_cotas_usuario(sess["usuario"], contar_tarefa=True)
                     proj = ctx.db.criar_recon3d_projeto(
                         sess["usuario"]["id"],
                         sess["usuario"]["username"],
@@ -1049,22 +1350,38 @@ def criar_handler(ctx: PlataformaContext):
                         observacoes=body.get("observacoes", ""),
                         medidas=body.get("medidas") or {},
                     )
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "recon3d_criar",
+                        categoria="ia_modelagem", recurso_tipo="recon3d", recurso_id=proj["id"], titulo=proj["nome"],
+                    )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "recon3d_criar", "estudio_recon", ip, f"Projeto #{proj['id']} - {proj['nome']}",
+                        "recon3d_criar", f"recon3d:{proj['id']}", ip, f"Projeto #{proj['id']} - {proj['nome']}", resultado="ok",
                     )
                     self._send_json({"ok": True, "projeto": proj})
                     return
 
+                if path.startswith("/api/estudio/recon/projetos/") and method == "DELETE":
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    ctx.db.excluir_recon3d_projeto(pid, usuario=sess["usuario"], definitivo=False)
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "excluir_projeto_recon3d", f"recon3d:{pid}", ip, f"Projeto #{pid} movido para lixeira", resultado="ok",
+                    )
+                    self._send_json({"ok": True})
+                    return
+
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/midia") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão para editar este projeto."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para enviar arquivos neste projeto.")
 
                     pasta = ctx.db.pasta_recon3d_projeto(pid)
                     arquivos = list(proj["arquivos"])
@@ -1076,6 +1393,7 @@ def criar_handler(ctx: PlataformaContext):
                     if "," in b64[:80]:
                         b64 = b64.split(",", 1)[1]
                     raw = base64.b64decode(b64)
+                    self._verificar_cotas_usuario(sess["usuario"], bytes_adicionais=len(raw))
 
                     novos_itens: list[dict] = []
                     if tipo_midia == "video" or nome_orig.lower().endswith((".mp4", ".mov", ".webm", ".avi", ".mkv")):
@@ -1112,18 +1430,21 @@ def criar_handler(ctx: PlataformaContext):
                         status="rascunho",
                         etapa_atual=f"{len(arquivos)} imagem(ns) pronta(s) para análise e reconstrução 3D.",
                     )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "upload_midia_recon3d", f"recon3d:{pid}", ip, f"{len(novos_itens)} arquivo(s) ({len(raw)} bytes)", resultado="ok",
+                    )
                     self._send_json({"ok": True, "adicionados": novos_itens, "projeto": proj_upd})
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/medidas") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para alterar medidas deste projeto.")
                     upd_campos: dict[str, Any] = {"medidas_json": body.get("medidas") or {}}
                     if "nome" in body and body["nome"]:
                         upd_campos["nome"] = body["nome"]
@@ -1136,14 +1457,14 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/processar") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para processar este projeto.")
+                    self._verificar_cotas_usuario(sess["usuario"], contar_tarefa=True)
                     if not proj["arquivos"]:
                         raise ValueError("Envie pelo menos uma foto ou vídeo antes de reconstruir o modelo 3D.")
                     if body.get("medidas"):
@@ -1151,31 +1472,37 @@ def criar_handler(ctx: PlataformaContext):
                     if body.get("simulacao_params"):
                         ctx.db.atualizar_recon3d_projeto(pid, simulacao_params_json=body["simulacao_params"])
                     res = ctx.recon3d.iniciar_processamento(pid, sess["usuario"]["id"], ctx.scheduler.indicadores_cache)
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "recon3d_processar",
+                        categoria="ia_modelagem", recurso_tipo="recon3d", recurso_id=pid, titulo=proj["nome"], status="processando",
+                    )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "recon3d_processar", "estudio_recon", ip, f"Projeto #{pid}",
+                        "recon3d_processar", f"recon3d:{pid}", ip, f"Projeto #{pid}", resultado="ok",
                     )
                     self._send_json(res)
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/cancelar") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para cancelar este projeto.")
                     ok_c = ctx.recon3d.cancelar(pid)
                     self._send_json({"ok": True, "cancelado": ok_c})
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/editar") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para editar este projeto.")
                     pasta = ctx.db.pasta_recon3d_projeto(pid)
                     arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
                     arq_orig = pasta / (proj.get("modelo_original_stl") or "modelo_original.stl")
@@ -1217,7 +1544,6 @@ def criar_handler(ctx: PlataformaContext):
                         "usuario": sess["usuario"]["username"],
                         "acao": desc_ed,
                     })
-                    # Toda edição zera a aprovação anterior — exige conferência antes do 3MF!
                     proj_upd = ctx.db.atualizar_recon3d_projeto(
                         pid,
                         status="aguardando_aprovacao",
@@ -1230,6 +1556,14 @@ def criar_handler(ctx: PlataformaContext):
                         simulacao_json=sim,
                         historico_edicoes_json=hist[-30:],
                     )
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "editar_modelo_3d",
+                        categoria="ia_modelagem", recurso_tipo="recon3d", recurso_id=pid, titulo=proj["nome"], detalhes=desc_ed,
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "editar_modelo_3d", f"recon3d:{pid}", ip, desc_ed, resultado="ok",
+                    )
                     self._send_json({
                         "ok": True,
                         "descricao": desc_ed,
@@ -1239,14 +1573,13 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/simular") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=False):
+                        raise PermissionError("Sem permissão para simular este projeto.")
                     pasta = ctx.db.pasta_recon3d_projeto(pid)
                     arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
                     if not arq_curr.is_file():
@@ -1262,16 +1595,15 @@ def criar_handler(ctx: PlataformaContext):
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/aprovar-gerar-3mf") and method == "POST":
-                    sess = self._exigir_auth("estudio.ver", verificar_csrf=True)
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
                     if not sess:
                         return
                     if not body.get("confirmado_pelo_usuario"):
                         raise ValueError("Aprovação explícita obrigatória antes de gerar o arquivo 3MF.")
                     pid = int(path.split("/")[5])
                     proj = ctx.db.obter_recon3d_projeto(pid)
-                    if sess["usuario"]["papel"] != "ADMINISTRADOR" and proj["usuario_id"] != sess["usuario"]["id"]:
-                        self._send_json({"erro": "Sem permissão."}, status=403)
-                        return
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para aprovar este projeto.")
                     pasta = ctx.db.pasta_recon3d_projeto(pid)
                     arq_curr = pasta / (proj.get("modelo_stl_arquivo") or "modelo_atual.stl")
                     if not arq_curr.is_file():
@@ -1305,8 +1637,7 @@ def criar_handler(ctx: PlataformaContext):
                         aprovado_por=sess["usuario"]["username"],
                         aprovado_em=agora_ap,
                     )
-                    # Salva também na biblioteca principal do Estúdio 3D se usuário tiver permissão
-                    if tem_permissao(sess["usuario"]["papel"], "estudio.editar"):
+                    if tem_permissao_usuario(sess["usuario"], "estudio.editar"):
                         try:
                             ctx.db.salvar_modelo_estudio(
                                 usuario_id=sess["usuario"]["id"],
@@ -1318,10 +1649,15 @@ def criar_handler(ctx: PlataformaContext):
                             )
                         except Exception:
                             pass
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "recon3d_aprovar_3mf",
+                        categoria="ia_modelagem", recurso_tipo="recon3d", recurso_id=pid, titulo=proj["nome"],
+                        detalhes=f"{nome_3mf} ({val_3mf['tamanho_bytes']} bytes)",
+                    )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
-                        "recon3d_aprovar_3mf", "estudio_recon", ip,
-                        f"Projeto #{pid} aprovado -> {nome_3mf} ({val_3mf['tamanho_bytes']} bytes)",
+                        "recon3d_aprovar_3mf", f"recon3d:{pid}", ip,
+                        f"Projeto #{pid} aprovado -> {nome_3mf} ({val_3mf['tamanho_bytes']} bytes)", resultado="ok",
                     )
                     self._send_json({
                         "ok": True,
@@ -1359,19 +1695,23 @@ def criar_handler(ctx: PlataformaContext):
                         self._send_json({"ok": False, "usou_ollama": False, "erro": str(exc)}, status=503)
                     return
 
-                # ---- Produtos ----
+                # ---- Produtos (Isolado por Usuário + Soft-Delete) ----
                 if path == "/api/produtos" and method == "POST":
                     sess = self._exigir_auth("produtos.editar", verificar_csrf=True)
                     if not sess:
                         return
-                    prod = ctx.db.salvar_produto(body, usuario_id=sess["usuario"]["id"])
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "salvar_produto", "produtos", ip, f"ID {prod['id']} - {prod['nome']}")
+                    prod = ctx.db.salvar_produto(body, usuario_id=sess["usuario"]["id"], usuario=sess["usuario"])
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "salvar_produto",
+                        categoria="produtos", recurso_tipo="produto", recurso_id=prod["id"], titulo=prod["nome"],
+                    )
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "salvar_produto", f"produto:{prod['id']}", ip, f"ID {prod['id']} - {prod['nome']}", resultado="ok")
                     margem_min = float(ctx.db.get_config("margem_minima_alerta_pct", 20.0) or 20.0)
                     if prod["preco_venda"] > 0 and prod["margem_pct"] < margem_min:
                         ctx.db.criar_notificacao(
                             "rentabilidade", "alta", f"Margem baixa em {prod['nome']}",
                             f"Margem cadastrada de {prod['margem_pct']:.1f}% está abaixo do mínimo configurado ({margem_min:.1f}%).",
-                            "#produtos",
+                            "#produtos", usuario_id=sess["usuario"]["id"],
                         )
                     self._send_json({"ok": True, "produto": prod})
                     return
@@ -1381,18 +1721,22 @@ def criar_handler(ctx: PlataformaContext):
                     if not sess:
                         return
                     pid = int(path.rsplit("/", 1)[-1])
-                    ctx.db.excluir_produto(pid)
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "excluir_produto", "produtos", ip, f"ID {pid}")
+                    ctx.db.excluir_produto(pid, usuario=sess["usuario"], definitivo=False)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "excluir_produto", f"produto:{pid}", ip, f"Movido para lixeira (ID {pid})", resultado="ok")
                     self._send_json({"ok": True})
                     return
 
-                # ---- Vendas ----
+                # ---- Vendas (Isolado por Usuário) ----
                 if path == "/api/vendas" and method == "POST":
                     sess = self._exigir_auth("vendas.registrar", verificar_csrf=True)
                     if not sess:
                         return
                     v = ctx.db.registrar_venda(body, usuario_id=sess["usuario"]["id"])
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "registrar_venda", "vendas", ip, f"ID {v['id']} - {v['produto_nome']} x{v['quantidade']}")
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "registrar_venda",
+                        categoria="vendas", recurso_tipo="venda", recurso_id=v["id"], titulo=f"{v['produto_nome']} x{v['quantidade']}",
+                    )
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "registrar_venda", "vendas", ip, f"ID {v['id']} - {v['produto_nome']} x{v['quantidade']}", resultado="ok")
                     self._send_json({"ok": True, "venda": v})
                     return
 
@@ -1506,7 +1850,7 @@ def criar_handler(ctx: PlataformaContext):
                     perfil_ia = obter_perfil_ia(sess["usuario"]["papel"])
                     is_adm = perfil_ia["is_admin"]
                     escopo_req = str(body.get("escopo", "COMPARTILHADO")).upper()
-                    escopo = "ADMIN_ONLY" if (is_adm and escopo_req == "ADMIN_ONLY") else "COMPARTILHADO"
+                    escopo = "ADMIN_ONLY" if (is_adm and escopo_req == "ADMIN_ONLY") else ("COMPARTILHADO" if is_adm else "PRIVADO_USUARIO")
                     conteudo = str(body.get("conteudo", "")).strip()
                     cat = str(body.get("categoria", "regra_negocio")).strip() or "regra_negocio"
                     chave = str(body.get("chave", "")).strip() or f"manual_{int(time.time())}"
@@ -1519,6 +1863,7 @@ def criar_handler(ctx: PlataformaContext):
                         status="ativo" if is_adm else "pendente_aprovacao",
                         confianca=0.98 if is_adm else 0.78,
                         criado_por=sess["usuario"]["username"],
+                        usuario_id=sess["usuario"]["id"],
                     )
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
@@ -1649,13 +1994,25 @@ def criar_handler(ctx: PlataformaContext):
                     self._send_json(res)
                     return
 
-                # ---- Backups ----
+                # ---- Backups (SQLite + Pacote Completo ZIP) ----
                 if path == "/api/backups" and method == "POST":
                     sess = self._exigir_auth("backup.gerenciar", verificar_csrf=True)
                     if not sess:
                         return
                     bkp = ctx.db.criar_backup("manual")
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_backup", "backup", ip, bkp["arquivo"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_backup", "backup", ip, bkp["arquivo"], resultado="ok")
+                    self._send_json({"ok": True, "backup": bkp, "backups": ctx.db.listar_backups()})
+                    return
+
+                if path == "/api/backups/completo-zip" and method == "POST":
+                    sess = self._exigir_auth("backup.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    bkp = ctx.db.criar_backup_completo_zip("completo")
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "criar_backup_completo", "backup", ip,
+                        f"{bkp['arquivo']} ({bkp['arquivos_incluidos']} arquivo(s))", resultado="ok",
+                    )
                     self._send_json({"ok": True, "backup": bkp, "backups": ctx.db.listar_backups()})
                     return
 
@@ -1664,8 +2021,99 @@ def criar_handler(ctx: PlataformaContext):
                     if not sess:
                         return
                     res = ctx.db.restaurar_backup(str(body.get("arquivo", "")))
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "restaurar_backup", "backup", ip, res["restaurado"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "restaurar_backup", "backup", ip, res["restaurado"], resultado="ok")
                     self._send_json({"ok": True, **res})
+                    return
+
+                # ---- Compartilhamento Explícito ----
+                if path == "/api/compartilhamentos" and method == "POST":
+                    sess = self._exigir_auth("compartilhamento.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    tipo_r = str(body.get("recurso_tipo", "")).strip()
+                    rid = int(body.get("recurso_id", 0))
+                    dest_id = body.get("destinatario_id")
+                    dest_user = str(body.get("destinatario_username", "")).strip().lower()
+                    if not dest_id and dest_user:
+                        encontrado = next((x for x in ctx.db.listar_usuarios() if x["username"].lower() == dest_user), None)
+                        if not encontrado:
+                            raise ValueError(f"Usuário '{dest_user}' não encontrado.")
+                        dest_id = encontrado["id"]
+                    if not dest_id:
+                        raise ValueError("Informe o usuário destinatário para compartilhar.")
+
+                    # Verifica se quem compartilha é o dono ou SUPERADMINISTRADOR
+                    prop_id = None
+                    if tipo_r == "produto":
+                        p = ctx.db.obter_produto(rid)
+                        if not p:
+                            raise ValueError("Produto não encontrado.")
+                        prop_id = p.get("usuario_id")
+                    elif tipo_r == "modelo_3d":
+                        meta, _ = ctx.db.obter_modelo_estudio(rid, usuario=sess["usuario"])
+                        prop_id = meta.get("usuario_id")
+                    elif tipo_r == "recon3d":
+                        pr = ctx.db.obter_recon3d_projeto(rid)
+                        prop_id = pr.get("usuario_id")
+                    else:
+                        raise ValueError("Tipo de recurso inválido.")
+
+                    if not eh_superadmin(sess["usuario"]) and int(prop_id or 0) != int(sess["usuario"]["id"]):
+                        raise PermissionError("Somente o proprietário ou o SUPERADMINISTRADOR pode compartilhar este item.")
+
+                    comp = ctx.db.compartilhar_recurso(
+                        tipo_r, rid, int(prop_id or sess["usuario"]["id"]), int(dest_id),
+                        permissao=str(body.get("permissao", "leitura")),
+                        criado_por=sess["usuario"]["username"],
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "compartilhar_recurso",
+                        f"{tipo_r}:{rid}", ip, f"Compartilhado com usuário ID {dest_id} ({comp['permissao']})", resultado="ok",
+                    )
+                    self._send_json({"ok": True, "compartilhamento": comp})
+                    return
+
+                if path.startswith("/api/compartilhamentos/") and method == "DELETE":
+                    sess = self._exigir_auth("dashboard.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    cid = int(path.rsplit("/", 1)[-1])
+                    ctx.db.revogar_compartilhamento(cid, sess["usuario"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "revogar_compartilhamento", f"comp:{cid}", ip, f"ID {cid}", resultado="ok")
+                    self._send_json({"ok": True})
+                    return
+
+                # ---- Lixeira (Recuperação de Exclusão Reversível) ----
+                if path == "/api/lixeira/restaurar" and method == "POST":
+                    sess = self._exigir_auth("dashboard.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    tipo_r = str(body.get("recurso_tipo", ""))
+                    rid = int(body.get("recurso_id", 0))
+                    ctx.db.restaurar_da_lixeira(tipo_r, rid, sess["usuario"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "restaurar_lixeira", f"{tipo_r}:{rid}", ip, "Item restaurado", resultado="ok")
+                    self._send_json({"ok": True})
+                    return
+
+                # ---- LGPD Aceite ----
+                if path == "/api/lgpd/aceitar" and method == "POST":
+                    sess = self._exigir_auth("dashboard.ver", verificar_csrf=True)
+                    if not sess:
+                        return
+                    dt = ctx.db.registrar_aceite_lgpd(sess["usuario"]["id"])
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "lgpd_aceite", "lgpd", ip, "Ciência da política de privacidade e monitoramento", resultado="ok")
+                    self._send_json({"ok": True, "aceito_em": dt})
+                    return
+
+                # ---- Encerramento Remoto de Sessões (Admin) ----
+                if path.startswith("/api/admin/sessoes/") and method == "DELETE":
+                    sess = self._exigir_auth("usuarios.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    sid = int(path.rsplit("/", 1)[-1])
+                    ok_kill = ctx.db.encerrar_sessao_por_id(sid)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "encerrar_sessao_remota", f"sessao:{sid}", ip, f"Sessão #{sid} encerrada", resultado="ok")
+                    self._send_json({"ok": ok_kill})
                     return
 
                 # ---- Configurações gerais ----
@@ -1679,15 +2127,16 @@ def criar_handler(ctx: PlataformaContext):
                         "margem_minima_alerta_pct", "tarifa_base_kwh", "mao_de_obra_hora",
                         "imposto_padrao_pct", "embalagem_padrao", "depreciacao_padrao",
                         "manutencao_padrao", "perdas_padrao", "backups_retencao",
+                        "lgpd_retencao_logs_dias", "politica_compartilhamento",
                     }
                     for k, v in body.items():
                         if k in permitidas:
                             ctx.db.set_config(k, v, u)
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], u, "atualizar_config", "configuracoes", ip, ",".join(k for k in body if k in permitidas))
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], u, "atualizar_config", "configuracoes", ip, ",".join(k for k in body if k in permitidas), resultado="ok")
                     self._send_json({"ok": True, "configs": ctx.db.get_all_configs()})
                     return
 
-                # ---- Usuários (Admin) ----
+                # ---- Usuários (SUPERADMIN / Admin autorizado) ----
                 if path == "/api/usuarios" and method == "POST":
                     sess = self._exigir_auth("usuarios.gerenciar", verificar_csrf=True)
                     if not sess:
@@ -1697,10 +2146,13 @@ def criar_handler(ctx: PlataformaContext):
                         body.get("email", ""),
                         body.get("nome_completo", ""),
                         body.get("senha", ""),
-                        papel=body.get("papel", "OPERADOR"),
+                        papel=body.get("papel", "USUARIO"),
                         precisa_trocar_senha=bool(body.get("precisa_trocar_senha", False)),
+                        permissoes=body.get("permissoes"),
+                        limites=body.get("limites"),
+                        criador=sess["usuario"],
                     )
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_usuario", "usuarios", ip, f"{u['username']} ({u['papel']})")
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "criar_usuario", "usuarios", ip, f"{u['username']} ({u['papel']})", resultado="ok")
                     self._send_json({"ok": True, "usuario": u})
                     return
 
@@ -1711,19 +2163,51 @@ def criar_handler(ctx: PlataformaContext):
                     uid = int(path.rsplit("/", 1)[-1])
                     u = ctx.db.atualizar_usuario(
                         uid,
+                        executor=sess["usuario"],
                         nome_completo=body.get("nome_completo"),
                         email=body.get("email"),
                         papel=body.get("papel"),
                         ativo=body.get("ativo"),
+                        status_conta=body.get("status_conta"),
                         nova_senha=body.get("nova_senha"),
                         desbloquear=bool(body.get("desbloquear", False)),
                         precisa_trocar_senha=body.get("precisa_trocar_senha"),
+                        permissoes=body.get("permissoes"),
+                        limites=body.get("limites"),
+                        excluir_reversivel=body.get("excluir_reversivel"),
                     )
-                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "atualizar_usuario", "usuarios", ip, f"ID {uid} ({u['username']})")
+                    acao_log = "atualizar_usuario"
+                    if body.get("nova_senha"):
+                        acao_log = "redefinir_senha_admin"
+                    elif body.get("permissoes") is not None:
+                        acao_log = "alterar_permissoes"
+                    elif body.get("status_conta") in ("bloqueado", "suspenso") or body.get("ativo") is False:
+                        acao_log = "bloquear_conta"
+                    elif body.get("excluir_reversivel") is True:
+                        acao_log = "excluir_conta_reversivel"
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], acao_log, f"usuario:{uid}", ip, f"@{u['username']} ({u['papel']} / {u['status_conta']})", resultado="ok")
+                    self._send_json({"ok": True, "usuario": u})
+                    return
+
+                if path.startswith("/api/usuarios/") and method == "DELETE":
+                    sess = self._exigir_auth("usuarios.gerenciar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    uid = int(path.rsplit("/", 1)[-1])
+                    u = ctx.db.atualizar_usuario(uid, executor=sess["usuario"], excluir_reversivel=True)
+                    ctx.db.registrar_auditoria(sess["usuario"]["id"], sess["usuario"]["username"], "excluir_conta_reversivel", f"usuario:{uid}", ip, f"@{u['username']} excluído de forma reversível", resultado="ok")
                     self._send_json({"ok": True, "usuario": u})
                     return
 
                 self._send_json({"erro": "Rota não encontrada."}, status=404)
+            except PermissionError as exc:
+                sess_tmp = self._sessao_atual()
+                if sess_tmp:
+                    ctx.db.registrar_auditoria(
+                        sess_tmp["usuario"]["id"], sess_tmp["usuario"]["username"], "tentativa_idor",
+                        path, ip, str(exc), resultado="negado",
+                    )
+                self._send_json({"erro": str(exc)}, status=403)
             except (ValueError, KeyError, json.JSONDecodeError) as exc:
                 self._send_json({"erro": str(exc)}, status=400)
             except Exception as exc:
