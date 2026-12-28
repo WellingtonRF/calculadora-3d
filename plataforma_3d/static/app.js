@@ -1943,9 +1943,22 @@ function renderBibliotecaEstudio(modelos) {
 
 async function carregarEstudio3D() {
   initStudioCanvasEvents();
-  const meta = await api("/api/estudio/meta");
+  let meta = { mesas: {}, modelos: [], fatiadores: [], blender: null, bpy_presets: [] };
+  try {
+    meta = await api("/api/estudio/meta");
+  } catch (_) {
+    // Modo GitHub Web sem servidor PC conectado
+    meta = {
+      mesas: { anycubic_kobra_x: { nome: "Anycubic Kobra X", x: 250, y: 250, z: 250 }, creality_ender_3: { nome: "Creality Ender 3", x: 220, y: 220, z: 250 } },
+      modelos: [], fatiadores: [], blender: { instalado: false }, bpy_presets: [],
+    };
+  }
   STUDIO.mesas = meta.mesas || {};
   renderBibliotecaEstudio(meta.modelos || []);
+  if (window.P3D_BLENDER) {
+    P3D_BLENDER.atualizarBadgeBlender(meta.blender);
+    if (meta.bpy_presets && meta.bpy_presets.length) P3D_BLENDER.popularPresetsBpy(meta.bpy_presets);
+  }
 
   // Preenche lista real de fatiadores detectados no servidor Windows
   const fats = meta.fatiadores || [];

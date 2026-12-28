@@ -108,11 +108,25 @@
   async function enviarArquivosMidia(files, forcarVideo = false) {
     if (!files || !files.length) return;
     try {
-      const proj = await garantirProjetoAtivo();
       const angulo = el("recAngulo").value || "frente";
+      let proj = null;
+      try {
+        proj = await garantirProjetoAtivo();
+      } catch (errProj) {
+        // Modo GitHub Pages sem PC servidor conectado -> reconhecimento automático direto no navegador!
+        const ehOffline = /offline|desligado|Failed to fetch|NetworkError/i.test(String(errProj.message || errProj));
+        if (!ehOffline || !window.P3D_BLENDER) throw errProj;
+        const f0 = files[0];
+        toast(`🤖 Reconhecendo e medindo '${f0.name}' automaticamente com IA no navegador...`);
+        const autoWeb = await P3D_BLENDER.reconhecerFotoNoNavegador(f0, el("recObs") ? el("recObs").value.trim() : "");
+        P3D_BLENDER.renderAutoReconhecimentoCard(autoWeb);
+        toast(`✅ IA reconheceu '${autoWeb.objeto_nome}' (${autoWeb.medidas_auto_mm.largura_mm}×${autoWeb.medidas_auto_mm.altura_mm} mm)!`);
+        return;
+      }
+
       for (const f of Array.from(files)) {
         const ehVideo = forcarVideo || /\.(mp4|mov|webm|avi|mkv)$/i.test(f.name) || (f.type || "").startsWith("video/");
-        toast(ehVideo ? `Extraindo quadros nítidos do vídeo '${f.name}'...` : `Enviando '${f.name}' (${angulo})...`);
+        toast(ehVideo ? `Extraindo quadros nítidos do vídeo '${f.name}'...` : `🤖 Enviando e reconhecendo '${f.name}' com IA automaticamente...`);
         const b64 = await fileToBase64(f);
         const res = await api(`/api/estudio/recon/projetos/${proj.id}/midia`, {
           method: "POST",
@@ -121,21 +135,44 @@
             angulo,
             nome_arquivo: f.name,
             conteudo_base64: b64,
+            auto_reconhecer: true,
           },
         });
         REC.projeto = res.projeto;
         atualizarUIComProjeto(res.projeto);
-        toast(
-          ehVideo
-            ? `🎬 ${res.adicionados.length} quadro(s) nítido(s) extraído(s) do vídeo!`
-            : `🖼️ Foto '${f.name}' salva (${angulo})!`
-        );
+        if (res.auto_reconhecimento && window.P3D_BLENDER) {
+          P3D_BLENDER.renderAutoReconhecimentoCard(res.auto_reconhecimento);
+          const m = res.auto_reconhecimento.medidas_auto_mm || {};
+          toast(`🤖 IA reconheceu '${res.auto_reconhecimento.objeto_nome}' (${m.largura_mm}×${m.profundidade_mm}×${m.altura_mm} mm)!`);
+        } else {
+          toast(
+            ehVideo
+              ? `🎬 ${res.adicionados.length} quadro(s) nítido(s) extraído(s) do vídeo!`
+              : `🖼️ Foto '${f.name}' salva (${angulo})!`
+          );
+        }
       }
       carregarListaProjetosRecon();
     } catch (ex) {
       toast(ex.message);
     }
   }
+
+  window.P3D_RECON_REANALISAR = async function () {
+    if (!REC.projeto || !REC.projeto.id) { toast("Envie uma foto primeiro."); return; }
+    toast("🤖 Re-analisando foto com a IA de visão e medidas...");
+    try {
+      const r = await api(`/api/estudio/recon/projetos/${REC.projeto.id}/auto-reconhecer`, {
+        method: "POST",
+        body: { nome: el("recNome") ? el("recNome").value.trim() : "", observacoes: el("recObs") ? el("recObs").value.trim() : "" },
+      });
+      REC.projeto = r.projeto;
+      if (r.auto_reconhecimento && window.P3D_BLENDER) {
+        P3D_BLENDER.renderAutoReconhecimentoCard(r.auto_reconhecimento);
+        toast(`✅ Foto re-analisada por ${r.auto_reconhecimento.motor_visao}!`);
+      }
+    } catch (ex) { toast(ex.message); }
+  };
 
   function renderCanvasRecon3D() {
     const canvas = el("recCanvas3D");

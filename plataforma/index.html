@@ -32,6 +32,7 @@
       </div>
       <div id="authServerStatus" class="muted" style="font-size:0.75rem; margin-top:5px;">Verificando conexão com o servidor...</div>
       <button type="button" id="btnEntrarOffline" class="btn sm hidden" style="margin-top:8px; width:100%; justify-content:center; border-color:#f59e0b; color:#b45309;">⚡ PC Servidor offline — Entrar usando Cache deste dispositivo</button>
+      <button type="button" id="btnEntrarGithubDireto" class="btn sm primary hidden" style="margin-top:8px; width:100%; justify-content:center;">🌐 Usar direto no Servidor GitHub (Estúdio 3D + API bpy + Calculadora)</button>
     </div>
 
     <!-- Setup do 1º Superadministrador (exibido apenas na 1ª execução) -->
@@ -333,6 +334,7 @@
             <div class="subtabs">
               <button type="button" class="subtab-btn active" data-st-tab="configurador">Configurador</button>
               <button type="button" class="subtab-btn" data-st-tab="editor">Editor</button>
+              <button type="button" class="subtab-btn" data-st-tab="bpy">🐍 API Blender (bpy)</button>
               <button type="button" class="subtab-btn" data-st-tab="preparacao">Preparação</button>
               <button type="button" class="subtab-btn" data-st-tab="conversor">Conversor</button>
               <button type="button" class="subtab-btn" data-st-tab="ia">IA Ollama</button>
@@ -380,6 +382,39 @@
                 </label>
               </div>
               <button type="button" class="btn primary" id="btnStAplicarEdit" style="width:100%; justify-content:center;">Aplicar Transformação e Apoiar na Mesa</button>
+            </div>
+
+            <!-- Sub-aba 2B: API Blender Python (bpy) -->
+            <div id="stPanel-bpy" class="subpanel">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                <strong style="font-size:0.88rem;">API Blender Python (<code>import bpy</code>)</strong>
+                <span id="stBpyStatusBadge" class="pill blue">Detectando Blender...</span>
+              </div>
+              <p class="muted" style="margin-top:0; font-size:0.8rem;">
+                Edite vértices, modificadores e primitivas diretamente com código <code>bpy</code> (a peça ativa na cena chama-se <code>"Cube"</code>, 1 unidade = 1 mm).
+              </p>
+              <div class="field">
+                <label for="stBpyPreset">Exemplos prontos (bpy)</label>
+                <select id="stBpyPreset"></select>
+              </div>
+              <div class="field">
+                <label for="stBpyIaPrompt">Ou peça para a IA escrever o código bpy em português</label>
+                <div style="display:flex; gap:6px;">
+                  <input id="stBpyIaPrompt" type="text" placeholder="Ex.: Mova o vértice 0 em +5mm no X e adicione chanfro de 2mm" />
+                  <button type="button" class="btn sm primary" id="btnStBpyGerarIa">✨ Gerar bpy com IA</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="stBpyCode">Código Python (Blender API — sandbox segura)</label>
+                <textarea id="stBpyCode" rows="7" style="font-family:Consolas,monospace; font-size:0.82rem; line-height:1.45;" spellcheck="false">import bpy
+bpy.data.objects["Cube"].data.vertices[0].co.x += 1.0</textarea>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn primary sm" id="btnStBpyRun">▶️ Executar API bpy na Peça 3D</button>
+                <button type="button" class="btn sm" id="btnStBpyResetCube">🔄 Cubo Padrão</button>
+                <button type="button" class="btn sm" id="btnStBpyDownload">💾 Baixar .py</button>
+              </div>
+              <pre id="stBpyOut" class="report-box hidden" style="margin-top:10px; font-size:0.78rem; white-space:pre-wrap;"></pre>
             </div>
 
             <!-- Sub-aba 3: Preparação para Impressão -->
@@ -566,10 +601,18 @@
             </div>
 
             <div class="card">
-              <div class="card-head"><h2>PASSO 2 — Informe ao Menos Uma Medida Conhecida (mm)</h2></div>
+              <div class="card-head"><h2>PASSO 2 — Reconhecimento &amp; Medidas Automáticas (mm)</h2></div>
+              <div id="recAutoVisionBox" class="hidden" style="margin-bottom:12px; padding:10px 12px; border-radius:10px; border:1px solid var(--primary); background:var(--soft); font-size:0.83rem;"></div>
+              <details style="margin-bottom:10px; font-size:0.8rem;">
+                <summary style="cursor:pointer; color:var(--primary); font-weight:600;">⚡ Visão IA Multimodal estilo Gemini/ChatGPT/Claude (opcional no modo GitHub)</summary>
+                <div style="display:flex; gap:6px; margin-top:6px;">
+                  <input id="recGithubGeminiKey" type="password" placeholder="Cole sua chave Gemini Vision (fica salva só no seu navegador)" style="font-size:0.8rem;" />
+                  <button type="button" class="btn sm" id="btnSalvarGithubGeminiKey">Salvar</button>
+                </div>
+                <div class="muted" style="font-size:0.74rem; margin-top:4px;">No servidor PC, você também pode cadastrar Gemini/OpenAI/Claude em Central do Agente IA → IAs Colaboradoras.</div>
+              </details>
               <p class="muted" style="margin-top:0; font-size:0.83rem;">
-                Todas as dimensões são em <strong>milímetros (mm)</strong> — exemplo: <code>12 cm = 120 mm</code>.
-                Informe pelo menos uma medida real (ex.: altura) para a IA calcular automaticamente as demais proporções com precisão.
+                Ao enviar uma foto, a IA já <strong>reconhece o objeto e preenche as medidas estimadas em mm automaticamente</strong>. Confira abaixo ou digite uma medida exata (ex.: <code>12 cm = 120 mm</code>) para precisão milimétrica.
               </p>
               <div class="form-grid">
                 <div class="field"><label for="recAlt">Altura real (mm)</label><input id="recAlt" type="number" step="0.5" min="1" placeholder="Ex.: 120" /></div>
@@ -1373,6 +1416,7 @@
 <script src="./offline_sync.js"></script>
 <script src="./app.js"></script>
 <script src="./recon3d.js"></script>
+<script src="./blender_studio.js"></script>
 <script src="./admin_security.js"></script>
 </body>
 </html>

@@ -26,6 +26,7 @@ import urllib.parse
 import webbrowser
 
 from . import __version__
+from .blender_api import PRESETS_BPY, detectar_blender, executar_script_bpy, gerar_script_bpy_com_ia
 from .calculator import (
     PRESETS_IMPRESSORA,
     PRESETS_MARKETPLACE,
@@ -43,6 +44,7 @@ from .recon3d_engine import (
     decodificar_imagem_segura,
     editar_modelo_por_comando,
     extrair_quadros_video,
+    reconhecer_e_medir_foto_automatico,
     redimensionar_malha_mm,
     simular_impressao_e_custos,
     verificar_e_reparar_malha,
@@ -390,7 +392,19 @@ def criar_handler(ctx: PlataformaContext):
                         "materiais": DENSIDADE_MATERIAL,
                         "modelos": ctx.db.listar_modelos_estudio(usuario_id=u["id"], ver_todos=ver_todos) if tem_permissao_usuario(u, "biblioteca.usar") else [],
                         "fatiadores": detectar_fatiadores_instalados(),
+                        "blender": detectar_blender(),
+                        "bpy_presets": PRESETS_BPY,
                         "ollama": ctx.ollama.verificar_status(),
+                    })
+                    return
+
+                if path == "/api/estudio/bpy/meta":
+                    sess = self._exigir_auth("estudio.ver")
+                    if not sess:
+                        return
+                    self._send_json({
+                        "blender": detectar_blender(),
+                        "presets": PRESETS_BPY,
                     })
                     return
 
@@ -1323,6 +1337,55 @@ def criar_handler(ctx: PlataformaContext):
                     self._send_json({"ok": True, **res})
                     return
 
+                # ---- Blender Python API (bpy) no Estúdio 3D ----
+                if path == "/api/estudio/bpy/executar" and method == "POST":
+                    sess = self._exigir_auth("estudio.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    self._verificar_cotas_usuario(sess["usuario"], contar_tarefa=True)
+                    codigo = str(body.get("codigo") or "")
+                    stl_b64_in = str(body.get("stl_base64") or "")
+                    stl_raw = base64.b64decode(stl_b64_in) if stl_b64_in else None
+                    res = executar_script_bpy(
+                        codigo,
+                        stl_raw,
+                        nome_objeto=str(body.get("nome") or "Cube"),
+                        impressora=str(body.get("impressora", "anycubic_kobra_x")),
+                        material=str(body.get("material", "PLA")),
+                        infill_pct=float(body.get("infill_pct", 20)),
+                        camada_mm=float(body.get("camada_mm", 0.20)),
+                        paredes=int(body.get("paredes", 2)),
+                        usar_suporte=bool(body.get("usar_suporte", False)),
+                    )
+                    ctx.db.registrar_evento_producao(
+                        sess["usuario"]["id"], sess["usuario"]["username"], "executar_bpy",
+                        categoria="estudio_3d", titulo=str(body.get("nome") or "Script bpy"),
+                        detalhes=f"{res['motor']} ({res['duracao_ms']} ms)",
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "executar_bpy", "estudio_3d", ip, f"{res['motor']} ({len(codigo)} chars)", resultado="ok",
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/estudio/bpy/gerar-ia" and method == "POST":
+                    sess = self._exigir_auth("estudio.editar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    res = gerar_script_bpy_com_ia(
+                        ctx.ollama,
+                        sess["usuario"],
+                        str(body.get("pedido") or ""),
+                        analise_atual=body.get("analise"),
+                    )
+                    ctx.db.registrar_auditoria(
+                        sess["usuario"]["id"], sess["usuario"]["username"],
+                        "gerar_script_bpy_ia", "estudio_3d", ip, f"Modelo: {res['modelo']}", resultado="ok",
+                    )
+                    self._send_json(res)
+                    return
+
                 if path == "/api/sistema/preparar-atualizacao" and method == "POST":
                     sess = self._exigir_auth("servidor.gerenciar", verificar_csrf=True)
                     if not sess:
@@ -1424,17 +1487,81 @@ def criar_handler(ctx: PlataformaContext):
                         })
 
                     arquivos.extend(novos_itens)
-                    proj_upd = ctx.db.atualizar_recon3d_projeto(
-                        pid,
-                        arquivos_json=arquivos[:MAX_IMAGENS_PROJETO],
-                        status="rascunho",
-                        etapa_atual=f"{len(arquivos)} imagem(ns) pronta(s) para análise e reconstrução 3D.",
-                    )
+                    arquivos_final = arquivos[:MAX_IMAGENS_PROJETO]
+                    auto_rec = None
+                    if body.get("auto_reconhecer", True):
+                        try:
+                            auto_rec = reconhecer_e_medir_foto_automatico(
+                                pasta,
+                                arquivos_final,
+                                nome_atual=proj.get("nome", ""),
+                                observacoes=proj.get("observacoes", ""),
+                                ollama_agent=ctx.ollama,
+                            )
+                        except Exception:
+                            auto_rec = None
+
+                    upd_k: dict[str, Any] = {
+                        "arquivos_json": arquivos_final,
+                        "status": "rascunho",
+                        "etapa_atual": (
+                            f"IA reconheceu '{auto_rec['objeto_nome']}' ({auto_rec['medidas_auto_mm']['largura_mm']}×{auto_rec['medidas_auto_mm']['profundidade_mm']}×{auto_rec['medidas_auto_mm']['altura_mm']} mm) automaticamente!"
+                            if auto_rec else f"{len(arquivos_final)} imagem(ns) pronta(s) para análise e reconstrução 3D."
+                        ),
+                    }
+                    if auto_rec:
+                        # Preenche medidas automaticamente se o usuário ainda não digitou medidas manuais
+                        meds_atuais = dict(proj.get("medidas") or {})
+                        if not any(meds_atuais.get(k) for k in ("altura_mm", "largura_mm", "profundidade_mm", "diametro_mm")):
+                            ma = auto_rec["medidas_auto_mm"]
+                            meds_atuais.update({
+                                "altura_mm": ma["altura_mm"],
+                                "largura_mm": ma["largura_mm"],
+                                "profundidade_mm": ma["profundidade_mm"],
+                            })
+                            if ma.get("diametro_mm"):
+                                meds_atuais["diametro_mm"] = ma["diametro_mm"]
+                            if ma.get("espessura_mm"):
+                                meds_atuais["espessura_mm"] = ma["espessura_mm"]
+                            upd_k["medidas_json"] = meds_atuais
+                        if proj.get("nome", "").lower() in ("meu objeto 3d", "objeto reconstruído 3d", ""):
+                            upd_k["nome"] = auto_rec["objeto_nome"]
+                        analise_prev = dict(proj.get("analise") or {})
+                        analise_prev["auto_reconhecimento"] = auto_rec
+                        upd_k["analise_json"] = analise_prev
+
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(pid, **upd_k)
                     ctx.db.registrar_auditoria(
                         sess["usuario"]["id"], sess["usuario"]["username"],
                         "upload_midia_recon3d", f"recon3d:{pid}", ip, f"{len(novos_itens)} arquivo(s) ({len(raw)} bytes)", resultado="ok",
                     )
-                    self._send_json({"ok": True, "adicionados": novos_itens, "projeto": proj_upd})
+                    self._send_json({"ok": True, "adicionados": novos_itens, "auto_reconhecimento": auto_rec, "projeto": proj_upd})
+                    return
+
+                if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/auto-reconhecer") and method == "POST":
+                    sess = self._exigir_auth("ia_modelagem.usar", verificar_csrf=True)
+                    if not sess:
+                        return
+                    pid = int(path.split("/")[5])
+                    proj = ctx.db.obter_recon3d_projeto(pid)
+                    if not ctx.db.usuario_pode_acessar_recurso(sess["usuario"], "recon3d", pid, proj["usuario_id"], exigir_escrita=True):
+                        raise PermissionError("Sem permissão para analisar este projeto.")
+                    pasta = ctx.db.pasta_recon3d_projeto(pid)
+                    auto_rec = reconhecer_e_medir_foto_automatico(
+                        pasta,
+                        proj["arquivos"],
+                        nome_atual=str(body.get("nome") or proj.get("nome", "")),
+                        observacoes=str(body.get("observacoes") or proj.get("observacoes", "")),
+                        ollama_agent=ctx.ollama,
+                    )
+                    analise_prev = dict(proj.get("analise") or {})
+                    analise_prev["auto_reconhecimento"] = auto_rec
+                    proj_upd = ctx.db.atualizar_recon3d_projeto(
+                        pid,
+                        analise_json=analise_prev,
+                        etapa_atual=f"IA reconheceu '{auto_rec['objeto_nome']}' automaticamente ({auto_rec['motor_visao']}).",
+                    )
+                    self._send_json({"ok": True, "auto_reconhecimento": auto_rec, "projeto": proj_upd})
                     return
 
                 if path.startswith("/api/estudio/recon/projetos/") and path.endswith("/medidas") and method == "POST":

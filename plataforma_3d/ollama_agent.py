@@ -852,6 +852,111 @@ class OllamaAgent:
                 self.db.atualizar_status_colaborador_ia(int(cid), f"erro: {str(exc)[:80]}", ms)
             raise RuntimeError(f"Colaborador '{colab.get('nome')}' falhou: {exc}") from exc
 
+    def chamar_visao_multimodal(
+        self,
+        imagem_base64: str,
+        prompt: str,
+        *,
+        mime_type: str = "image/png",
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        """
+        Envia a imagem REAL para IA multimodal de visão (igual Gemini / ChatGPT / Claude):
+        1) Colaborador Gemini / OpenAI-compatível (GPT-4o / Claude via OpenRouter / Gemini Flash) ativo;
+        2) Modelo Vision local no Ollama (llava, qwen2.5vl, moondream, llama3.2-vision, gemma3) se instalado.
+        Retorna {"ok": True, "texto": ..., "motor": ..., "multimodal": True} ou {"ok": False}.
+        """
+        img_clean = str(imagem_base64 or "").split(",", 1)[-1].strip()
+        if not img_clean:
+            return {"ok": False, "erro": "Imagem vazia."}
+
+        # 1. Tenta IAs colaboradoras multimodais ativas (Gemini / GPT / Claude / OpenRouter)
+        colabs = self.db.listar_colaboradores_ia(apenas_ativos=True, incluir_chave_real=True)
+        for colab in colabs:
+            prov = str(colab.get("provedor", "")).lower()
+            base = str(colab.get("base_url", "")).rstrip("/")
+            modelo = str(colab.get("modelo", "")).strip()
+            api_key = str(colab.get("api_key", "") or "").strip()
+            try:
+                if prov == "gemini" and api_key:
+                    url = f"{base}/v1beta/models/{modelo}:generateContent?key={api_key}"
+                    payload = {
+                        "contents": [{
+                            "role": "user",
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": mime_type, "data": img_clean}},
+                            ],
+                        }],
+                        "generationConfig": {"temperature": 0.15, "maxOutputTokens": 900},
+                    }
+                    req = urllib.request.Request(
+                        url, data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "User-Agent": "Plataforma3D-Vision/3.7"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    cands = data.get("candidates") or []
+                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                    txt = "".join(str(p.get("text", "")) for p in parts).strip()
+                    if txt:
+                        return {"ok": True, "texto": txt, "motor": f"Visão Multimodal — {colab['nome']} ({modelo})", "multimodal": True}
+
+                elif prov == "openai_compat" and api_key:
+                    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+                    payload = {
+                        "model": modelo,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{img_clean}"}},
+                            ],
+                        }],
+                        "temperature": 0.15,
+                        "max_tokens": 900,
+                    }
+                    req = urllib.request.Request(
+                        url, data=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {api_key}",
+                            "User-Agent": "Plataforma3D-Vision/3.7",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    choices = data.get("choices") or []
+                    txt = str(((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+                    if txt:
+                        return {"ok": True, "texto": txt, "motor": f"Visão Multimodal — {colab['nome']} ({modelo})", "multimodal": True}
+            except Exception:
+                continue
+
+        # 2. Tenta modelo de visão local no Ollama (ex.: llava, qwen2.5vl, moondream, llama3.2-vision, gemma3)
+        st = self.verificar_status()
+        if st["online"]:
+            vision_tags = ("vl", "vision", "llava", "moondream", "minicpm-v", "bakllava", "gemma3")
+            v_mod = next((m["name"] for m in st["modelos"] if any(k in m["name"].lower() for k in vision_tags)), "")
+            if v_mod:
+                try:
+                    payload = {
+                        "model": v_mod,
+                        "messages": [{"role": "user", "content": prompt, "images": [img_clean]}],
+                        "stream": False,
+                        "options": {"temperature": 0.15, "num_predict": 600, "num_ctx": 2048},
+                    }
+                    data = self._request_json(f"{st['url']}/api/chat", payload=payload, timeout=90.0)
+                    txt = str((data.get("message") or {}).get("content") or "").strip()
+                    if txt:
+                        return {"ok": True, "texto": txt, "motor": f"Ollama Vision Local ({v_mod})", "multimodal": True}
+                except Exception:
+                    pass
+
+        return {"ok": False, "multimodal": False, "erro": "Nenhum modelo multimodal de visão configurado ainda."}
+
     def testar_colaborador_ia(self, colab_id: int) -> dict[str, Any]:
         colab = self.db.obter_colaborador_ia(colab_id, incluir_chave_real=True)
         t0 = time.monotonic()

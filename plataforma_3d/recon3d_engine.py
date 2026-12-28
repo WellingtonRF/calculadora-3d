@@ -304,6 +304,316 @@ def _segmentar_objeto(bgr: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _detectar_cor_dominante_pt(bgr: np.ndarray, mask: np.ndarray) -> str:
+    """Identifica a cor dominante real do objeto para enriquecer a descrição automática."""
+    pts = bgr[mask > 0]
+    if pts.size == 0:
+        return "indefinida"
+    b, g, r = [float(x) for x in np.median(pts, axis=0)]
+    mx, mn = max(r, g, b), min(r, g, b)
+    if mx < 55:
+        return "preto/grafite"
+    if mn > 195 and (mx - mn) < 35:
+        return "branco/claro"
+    if (mx - mn) < 28:
+        return "cinza/metálico"
+    if r >= g and r >= b:
+        return "laranja/amarelo" if g > 140 else "vermelho/terracota"
+    if g >= r and g >= b:
+        return "verde"
+    return "azul/ciano"
+
+
+def _detectar_referencia_escala_cv(bgr: np.ndarray, bbox_obj: list[int]) -> dict[str, Any] | None:
+    """
+    Detecta automaticamente referências físicas conhecidas na foto (ex.: moeda de 1 Real ~27 mm
+    ou cartão padrão ISO 85.6×53.98 mm / proporção 1.586:1 ao lado do objeto) usando OpenCV.
+    """
+    h, w = bgr.shape[:2]
+    bx, by, bw, bh = bbox_obj
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+
+    # Mascareia a região do objeto principal para procurar referências ao lado dele
+    edges[max(0, by - 4):min(h, by + bh + 4), max(0, bx - 4):min(w, bx + bw + 4)] = 0
+    cnts, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        area = float(cv2.contourArea(c))
+        if area < (w * h) * 0.008 or area > (w * h) * 0.25:
+            continue
+        rx, ry, rw, rh = cv2.boundingRect(c)
+        if rw < 24 or rh < 24:
+            continue
+        ratio = max(rw, rh) / max(1.0, min(rw, rh))
+        perim = max(1.0, float(cv2.arcLength(c, True)))
+        approx = cv2.approxPolyDP(c, 0.03 * perim, True)
+        # Cartão padrão bancário/RG/CR80 (85.6 x 53.98 mm -> razão ~1.586)
+        if len(approx) == 4 and 1.50 <= ratio <= 1.67:
+            px_por_mm = max(rw, rh) / 85.6
+            return {
+                "tipo": "cartao_padrao_iso",
+                "descricao": "Cartão retangular padrão detectado ao lado do objeto (85,6 × 54,0 mm)",
+                "px_por_mm": round(px_por_mm, 4),
+                "confianca_pct": 82,
+            }
+    return None
+
+
+def _gerar_bpy_sugerido_auto(nome: str, dim_x: float, dim_y: float, dim_z: float, forma: str, furos: list[dict]) -> str:
+    """Gera um script `import bpy` limpo e funcional em milímetros para o objeto reconhecido."""
+    dx = round(max(5.0, dim_x), 1)
+    dy = round(max(4.0, dim_y), 1)
+    dz = round(max(4.0, dim_z), 1)
+    linhas = [
+        "import bpy",
+        f"# Modelo inicial gerado automaticamente pela IA para: {nome}",
+        "for o in list(bpy.data.objects):",
+        "    bpy.data.objects.remove(o, do_unlink=True)",
+    ]
+    if "cilindr" in forma.lower() or "redond" in forma.lower() or "vaso" in forma.lower():
+        rad = round(dx / 2.0, 2)
+        linhas.extend([
+            f"bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius={rad}, depth={dz}, location=(0, 0, {round(dz / 2.0, 2)}))",
+            "obj = bpy.context.active_object",
+            'obj.name = "Cube"',
+        ])
+    else:
+        linhas.extend([
+            f"bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, {round(dz / 2.0, 2)}))",
+            "obj = bpy.context.active_object",
+            'obj.name = "Cube"',
+            f"obj.scale = ({dx}, {dy}, {dz})",
+            'mod_b = obj.modifiers.new(name="Chanfro", type="BEVEL")',
+            "mod_b.width = 1.2",
+            "mod_b.segments = 2",
+        ])
+    if furos:
+        f0 = furos[0]
+        r_f = round(max(1.5, float(f0.get("diametro_mm", 6.0)) / 2.0), 2)
+        linhas.extend([
+            f"bpy.ops.mesh.primitive_cylinder_add(vertices=32, radius={r_f}, depth={round(max(dx, dy, dz) + 20, 1)}, location=(0, 0, {round(dz / 2.0, 2)}))",
+            "furo = bpy.context.active_object",
+            'mod_f = obj.modifiers.new(name="FuroDetectado", type="BOOLEAN")',
+            'mod_f.operation = "DIFFERENCE"',
+            "mod_f.object = furo",
+            "bpy.context.view_layer.objects.active = obj",
+            'bpy.ops.object.modifier_apply(modifier="FuroDetectado")',
+            "bpy.data.objects.remove(furo, do_unlink=True)",
+        ])
+    return "\n".join(linhas) + "\n"
+
+
+def reconhecer_e_medir_foto_automatico(
+    pasta_projeto: Path,
+    arquivos_info: list[dict[str, Any]],
+    *,
+    nome_atual: str = "",
+    observacoes: str = "",
+    ollama_agent=None,
+) -> dict[str, Any]:
+    """
+    Reconhecimento e medição AUTOMÁTICA ao enviar foto (estilo Gemini / ChatGPT / Claude):
+    1) Segmenta o objeto em OpenCV (contorno, proporção W:H, furos reais, simetria, cor, referência de escala).
+    2) Envia a foto real para Visão Multimodal (Gemini / GPT / Claude / Ollama Vision) se configurada;
+       senão usa o Ollama local + fusão com métricas geométricas reais do OpenCV.
+    3) Estima automaticamente nome do objeto, categoria, modo de uso, medidas em mm (altura, largura,
+       profundidade, diâmetro, furos) e gera script `import bpy` inicial.
+    """
+    if not arquivos_info:
+        raise ValueError("Envie ao menos uma foto para o reconhecimento automático.")
+
+    info_prim = arquivos_info[0]
+    arq_prim = pasta_projeto / info_prim["arquivo"]
+    if not arq_prim.is_file():
+        raise ValueError("Arquivo da imagem não encontrado no projeto.")
+
+    raw = arq_prim.read_bytes()
+    bgr, png_limpo = decodificar_imagem_segura(raw, max_lado=768)
+    seg = _segmentar_objeto(bgr)
+    bx_p, by_p, bw_px, bh_px = seg["bbox_px"]
+    cor_dom = _detectar_cor_dominante_pt(bgr[by_p:by_p + bh_px, bx_p:bx_p + bw_px], seg["crop_mask"])
+    ref_cv = _detectar_referencia_escala_cv(bgr, seg["bbox_px"])
+
+    # Classificação geométrica base via OpenCV (sempre executada, real e instantânea)
+    eh_cilindro = seg["simetria_x"] >= 0.85 and seg["circularidade"] >= 0.48 and not seg["furos"]
+    eh_placa_furos = len(seg["furos"]) > 0
+    if eh_placa_furos:
+        forma_cv = "Peça funcional/técnica com furos internos"
+        modo_cv = "funcional"
+    elif eh_cilindro:
+        forma_cv = "Objeto cilíndrico/simétrico de revolução"
+        modo_cv = "visual"
+    elif seg["solidez"] < 0.78:
+        forma_cv = "Suporte ou peça recortada com encaixes/saliências"
+        modo_cv = "funcional"
+    else:
+        forma_cv = "Bloco/organizador geométrico"
+        modo_cv = "visual"
+
+    # Medidas base via referência CV (se cartão detectado) ou proporção calibrada
+    if ref_cv:
+        px_mm = ref_cv["px_por_mm"]
+        est_lar = round(max(10.0, min(240.0, bw_px / px_mm)), 1)
+        est_alt = round(max(10.0, min(240.0, bh_px / px_mm)), 1)
+        origem_med = "referencia_visual_detectada"
+        conf_med = int(ref_cv["confianca_pct"])
+        ref_txt = ref_cv["descricao"]
+    else:
+        # Escala proporcional padrão realista (altura base ~90 mm ou largura proporcional)
+        if seg["aspect_w_h"] >= 1.0:
+            est_lar = 95.0
+            est_alt = round(max(12.0, min(220.0, 95.0 / max(0.25, seg["aspect_w_h"]))), 1)
+        else:
+            est_alt = 100.0
+            est_lar = round(max(12.0, min(220.0, 100.0 * seg["aspect_w_h"])), 1)
+        origem_med = "estimativa_ia_proporcional"
+        conf_med = 62
+        ref_txt = "Sem régua/cartão ao lado — medidas estimadas por proporção real dos pixels (confira/ajuste se precisar de encaixe exato)"
+
+    est_prof = round(est_lar if eh_cilindro else (max(6.0, est_lar * 0.22) if eh_placa_furos else max(15.0, est_lar * 0.55)), 1)
+    est_dia = est_lar if eh_cilindro else None
+    est_esp = round(max(3.0, min(20.0, est_prof * 0.35)), 1) if eh_placa_furos else None
+
+    objeto_nome = nome_atual if (nome_atual and nome_atual.lower() not in ("meu objeto 3d", "objeto reconstruído 3d")) else (
+        f"Peça Técnica com {len(seg['furos'])} Furo(s) ({cor_dom})" if eh_placa_furos else
+        (f"Objeto Cilíndrico ({cor_dom})" if eh_cilindro else f"Peça 3D {cor_dom.capitalize()}")
+    )
+    categoria = "Peças Funcionais" if modo_cv == "funcional" else "Decoração / Utilidades"
+    descricao_ia = (
+        f"Visão Computacional (OpenCV): {forma_cv}, cor predominante {cor_dom}, "
+        f"proporção frontal {seg['aspect_w_h']:.2f}:1, solidez {seg['solidez'] * 100:.0f}%, "
+        f"simetria horizontal {seg['simetria_x'] * 100:.0f}%."
+    )
+    detalhes_geom = [
+        f"Contorno isolado em {bw_px}×{bh_px} px (proporção {seg['aspect_w_h']:.2f}:1)",
+        f"Cor dominante: {cor_dom} | Solidez: {seg['solidez'] * 100:.0f}% | Vértices: {seg['vertices_contorno']}",
+    ]
+    motor_visao = "OpenCV Visão Computacional"
+    usou_multimodal = False
+
+    # 2. Tenta Visão Multimodal REAL (Gemini / ChatGPT / Claude / Ollama Vision) — envia a foto!
+    if ollama_agent is not None:
+        img_b64 = base64.b64encode(png_limpo).decode("ascii")
+        prompt_visao = (
+            "Analise esta fotografia de um objeto real para impressão 3D e responda ESTRITAMENTE em JSON válido "
+            "(sem markdown fora do JSON) com as chaves:\n"
+            '{"objeto_nome": "nome curto em PT-BR", "categoria": "categoria", '
+            '"modo_uso": "visual|funcional|reposicao", '
+            '"descricao": "descrição clara do objeto e partes visíveis", '
+            '"referencia_escala": "régua/mão/objeto conhecido se houver, ou estimativa por classe do objeto", '
+            '"altura_mm": 0, "largura_mm": 0, "profundidade_mm": 0, "diametro_mm": null, "espessura_mm": null, '
+            '"confianca_pct": 75, "detalhes_geometricos": ["lista de curvas, furos, encaixes, saliências"]}\n'
+            f"Dados reais medidos nos pixels por OpenCV: proporção largura/altura={seg['aspect_w_h']:.2f}:1, "
+            f"furos internos detectados={len(seg['furos'])}, simetria={seg['simetria_x']:.2f}. "
+            f"Observações do usuário: {observacoes or 'nenhuma'}. "
+            "Estime as dimensões reais prováveis em milímetros coerentes com o tipo do objeto e a proporção real dos pixels."
+        )
+        vis = ollama_agent.chamar_visao_multimodal(img_b64, prompt_visao, mime_type="image/png")
+        if vis.get("ok") and vis.get("texto"):
+            usou_multimodal = True
+            motor_visao = vis.get("motor", "IA Multimodal")
+            raw_j = vis["texto"]
+            m_j = re.search(r"\{.*\}", raw_j, re.DOTALL)
+            if m_j:
+                try:
+                    parsed = json.loads(m_j.group(0))
+                    if parsed.get("objeto_nome"):
+                        objeto_nome = str(parsed["objeto_nome"])[:100]
+                    if parsed.get("categoria"):
+                        categoria = str(parsed["categoria"])[:60]
+                    if parsed.get("modo_uso") in MODOS_USO_VALIDOS:
+                        modo_cv = parsed["modo_uso"]
+                    if parsed.get("descricao"):
+                        descricao_ia = str(parsed["descricao"])[:600]
+                    if parsed.get("referencia_escala"):
+                        ref_txt = str(parsed["referencia_escala"])[:220]
+                    if parsed.get("altura_mm") and float(parsed["altura_mm"]) > 2:
+                        est_alt = round(min(240.0, float(parsed["altura_mm"])), 1)
+                    if parsed.get("largura_mm") and float(parsed["largura_mm"]) > 2:
+                        est_lar = round(min(240.0, float(parsed["largura_mm"])), 1)
+                    if parsed.get("profundidade_mm") and float(parsed["profundidade_mm"]) > 2:
+                        est_prof = round(min(240.0, float(parsed["profundidade_mm"])), 1)
+                    if parsed.get("diametro_mm") and float(parsed["diametro_mm"]) > 2:
+                        est_dia = round(min(240.0, float(parsed["diametro_mm"])), 1)
+                    if parsed.get("espessura_mm") and float(parsed["espessura_mm"]) > 1:
+                        est_esp = round(min(80.0, float(parsed["espessura_mm"])), 1)
+                    if parsed.get("confianca_pct"):
+                        conf_med = max(25, min(95, int(float(parsed["confianca_pct"]))))
+                    if isinstance(parsed.get("detalhes_geometricos"), list) and parsed["detalhes_geometricos"]:
+                        detalhes_geom = [str(x)[:140] for x in parsed["detalhes_geometricos"][:6]]
+                    origem_med = "visao_ia_multimodal"
+                except Exception:
+                    descricao_ia = raw_j[:500]
+        else:
+            # 3. Fusão com Ollama local (texto) quando nenhuma visão multimodal está conectada
+            try:
+                st_ol = ollama_agent.verificar_status()
+                if st_ol["online"] and st_ol["modelos"]:
+                    mod_loc = st_ol["modelo_configurado"] or st_ol["modelos"][0]["name"]
+                    resp_ol = ollama_agent.gerar_chat(
+                        system_prompt="Você é engenheiro de impressão 3D. Em 2 frases curtas em português, descreva o tipo de peça e recomende se é melhor imprimir como peça funcional ou decorativa.",
+                        user_prompt=(
+                            f"Foto analisada por OpenCV: {forma_cv}, cor {cor_dom}, proporção L/A {seg['aspect_w_h']:.2f}:1, "
+                            f"{len(seg['furos'])} furo(s), simetria {seg['simetria_x']*100:.0f}%, arquivo '{info_prim.get('nome_original', '')}', obs: '{observacoes}'."
+                        ),
+                        modelo_override=mod_loc,
+                        max_tokens=120,
+                        num_ctx=1024,
+                    )
+                    if resp_ol:
+                        descricao_ia = resp_ol
+                        motor_visao = f"OpenCV + Ollama Local ({mod_loc})"
+            except Exception:
+                pass
+
+    # Converte furos reais do OpenCV para mm usando a escala auto-detectada
+    ref_max = max(est_lar, est_alt)
+    furos_mm = []
+    for idx_f, f in enumerate(seg["furos"][:8], 1):
+        d_mm = round(max(1.5, f["diam_rel"] * ref_max), 1)
+        furos_mm.append({
+            "id": idx_f,
+            "tipo": f["tipo"],
+            "diametro_mm": d_mm,
+            "pos_x_mm": round(f["cx_rel"] * est_lar, 1),
+            "pos_z_mm": round(f["cy_rel"] * est_alt, 1),
+        })
+        detalhes_geom.append(f"Furo #{idx_f} detectado: Ø ~{d_mm} mm ({f['tipo']})")
+
+    margem_inc = round(max(est_lar, est_alt) * ((100 - conf_med) / 250.0), 1)
+    script_bpy = _gerar_bpy_sugerido_auto(objeto_nome, est_lar, est_prof, est_alt, forma_cv, furos_mm)
+
+    return {
+        "ok": True,
+        "objeto_nome": objeto_nome,
+        "categoria": categoria,
+        "modo_uso_sugerido": modo_cv,
+        "descricao_ia": descricao_ia,
+        "motor_visao": motor_visao,
+        "usou_visao_multimodal": usou_multimodal,
+        "dica_multimodal": (
+            "" if usou_multimodal else
+            "Para reconhecimento visual avançado igual ao Gemini/ChatGPT/Claude, conecte uma chave Gemini Flash (gratuita) ou OpenAI/Claude em Central do Agente IA → IAs Colaboradoras (ou informe no painel de Visão IA)."
+        ),
+        "referencia_escala_detectada": ref_txt,
+        "medidas_auto_mm": {
+            "altura_mm": est_alt,
+            "largura_mm": est_lar,
+            "profundidade_mm": est_prof,
+            "diametro_mm": est_dia,
+            "espessura_mm": est_esp,
+            "origem": origem_med,
+            "confianca_pct": conf_med,
+            "margem_incerteza_mm": margem_inc,
+        },
+        "cor_dominante": cor_dom,
+        "furos_detectados_mm": furos_mm,
+        "detalhes_geometricos": detalhes_geom,
+        "script_bpy_sugerido": script_bpy,
+    }
+
+
 def analisar_imagens_objeto(
     imagens_info: list[dict[str, Any]],
     pasta_projeto: Path,

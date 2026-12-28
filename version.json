@@ -1,10 +1,9 @@
 {
-  "version": "3.6.0",
-  "released_at": "2026-12-24",
+  "version": "3.7.0",
+  "released_at": "2026-12-27",
   "notes": [
-    "CONTA PRINCIPAL SUPERADMINISTRADOR: proprietário único com controle total, protegido contra alterações por qualquer outro usuário, com autenticação reforçada 2FA (TOTP RFC 6238).",
-    "ISOLAMENTO TOTAL MULTIUSUÁRIO (ANTI-IDOR): produtos, vendas, modelos 3D, fotos, vídeos, arquivos .3MF, relatórios e histórico/contexto da IA Ollama 100% isolados por usuário no backend e SQLite, com compartilhamento explícito auditado.",
-    "CENTRAL DE ADMINISTRAÇÃO & AUDITORIA: monitoramento transparente da produção por usuário/período/categoria, visão individual por usuário, encerramento remoto de sessões, permissões individuais por módulo, cotas de armazenamento/tarefas e detecção de acessos suspeitos.",
-    "CRIPTOGRAFIA EM REPOUSO, LIXEIRA REVERSÍVEL, BACKUP COMPLETO (.ZIP) E LGPD: segredos criptografados com chave local (Encrypt-then-MAC), recuperação de exclusões, pacote ZIP (banco + modelos 3D + projetos) e exportação de dados pessoais LGPD."
+    "API BLENDER PYTHON (bpy) NO ESTÚDIO 3D: suporte real ao Blender 5.3 nativo instalado no servidor (ex.: bpy.data.objects[\"Cube\"].data.vertices[0].co.x += 1.0, modificadores Bevel/Boolean, criação paramétrica e geração de scripts bpy por IA) com sandbox AST de segurança + motor Web bpy no GitHub Pages.",
+    "RECONHECIMENTO E MEDIÇÃO AUTOMÁTICA DE FOTOS COM IA (ESTILO GEMINI / CHATGPT / CLAUDE): ao enviar ou fotografar um objeto, o sistema reconhece automaticamente o objeto, estima dimensões reais em milímetros, detecta furos e referências visuais (como cartão ISO), preenche os campos de medidas e já gera o script bpy inicial.",
+    "SERVIDOR GITHUB PAGES APRIMORADO: modo direto no GitHub Pages (https://wellingtonrf.github.io/calculadora-3d/plataforma/) com Estúdio 3D, editor API bpy, reconhecimento automático de fotos (Canvas CV + Gemini Vision opcional) e sincronização automática com o PC servidor."
   ]
 }
